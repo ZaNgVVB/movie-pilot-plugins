@@ -129,7 +129,7 @@ def test_subscribe_sync_dedup_and_never_closes_subscription() -> None:
                 success=True,
                 share_code="sw3free_remux",
                 normalized_url=url,
-                target_dir="/我的接收/Re0转存/电影",
+                target_dir="/我的接收/Re0转存",
                 target_cid=12345,
                 selected_count=1,
                 message="转存成功",

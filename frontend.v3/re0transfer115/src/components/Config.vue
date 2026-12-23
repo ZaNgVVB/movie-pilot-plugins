@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, ref, watch } from 'vue'
+import { inject, ref, watch } from 'vue'
 import type { HostApiClient, HostToast, PluginConfigForm } from '../types/plugin'
 
 const DEFAULT_CONFIG: PluginConfigForm = {
@@ -17,10 +17,6 @@ const DEFAULT_CONFIG: PluginConfigForm = {
   u115_cookie: '',
   p115_request_interval: 2.5,
   default_target_dir: '/我的接收/Re0转存',
-  movie_target_dir: '/我的接收/Re0转存/电影',
-  tv_target_dir: '/我的接收/Re0转存/剧集',
-  anime_target_dir: '/我的接收/Re0转存/动漫',
-  custom_target_dirs: [],
   auto_organize: false,
   auto_subscribe_enabled: false,
   auto_subscribe_cron: '0 */2 * * *',
@@ -31,6 +27,18 @@ const DEFAULT_CONFIG: PluginConfigForm = {
   exclude_keywords: 'TC,TS,枪版,预告,花絮',
   quality_priority: '2160p,4K,Remux,原盘,杜比视界,HDR,1080p',
   onlyonce: false,
+}
+
+function mergeKnownConfig(raw?: Partial<PluginConfigForm>): PluginConfigForm {
+  const next: PluginConfigForm = { ...DEFAULT_CONFIG }
+  if (!raw) return next
+  const keys = Object.keys(DEFAULT_CONFIG) as Array<keyof PluginConfigForm>
+  for (const key of keys) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      ;(next as Record<string, unknown>)[key] = raw[key]
+    }
+  }
+  return next
 }
 
 const props = withDefaults(
@@ -57,31 +65,15 @@ const toast = inject<HostToast | null>('moviepilot:toast', null)
 const showRe0Cookie = ref(false)
 const show115Cookie = ref(false)
 
-const form = ref<PluginConfigForm>({
-  ...DEFAULT_CONFIG,
-  ...(props.initialConfig || {}),
-})
+const form = ref<PluginConfigForm>(mergeKnownConfig(props.initialConfig))
 
 watch(
   () => props.initialConfig,
   next => {
-    form.value = {
-      ...DEFAULT_CONFIG,
-      ...(next || {}),
-    }
+    form.value = mergeKnownConfig(next)
   },
   { deep: true },
 )
-
-const customDirsText = computed({
-  get: () => (Array.isArray(form.value.custom_target_dirs) ? form.value.custom_target_dirs.join('\n') : ''),
-  set: (val: string) => {
-    form.value.custom_target_dirs = val
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean)
-  },
-})
 
 function handleSave() {
   const payload: PluginConfigForm = {
@@ -224,43 +216,13 @@ function handleSave() {
     <v-card variant="outlined">
       <v-card-title class="re0-card-heading">目标接收目录与整理联动</v-card-title>
       <v-card-text class="re0-field-stack">
-        <div class="re0-two-col">
-          <v-text-field
-            v-model="form.default_target_dir"
-            label="默认接收目录"
-            density="compact"
-            variant="outlined"
-            hide-details
-          />
-          <v-text-field
-            v-model="form.movie_target_dir"
-            label="电影接收目录"
-            density="compact"
-            variant="outlined"
-            hide-details
-          />
-          <v-text-field
-            v-model="form.tv_target_dir"
-            label="剧集接收目录"
-            density="compact"
-            variant="outlined"
-            hide-details
-          />
-          <v-text-field
-            v-model="form.anime_target_dir"
-            label="动漫接收目录"
-            density="compact"
-            variant="outlined"
-            hide-details
-          />
-        </div>
-        <v-textarea
-          v-model="customDirsText"
-          label="额外自定义常用目录（每行一个 POSIX 路径，供界面快捷切换）"
-          rows="2"
+        <v-text-field
+          v-model="form.default_target_dir"
+          label="默认接收目录"
+          hint="所有转存任务默认写入该 115 网盘路径（如 /我的接收/Re0转存），目录不存在时自动创建。"
+          persistent-hint
           density="compact"
           variant="outlined"
-          hide-details
         />
         <v-switch
           v-model="form.auto_organize"

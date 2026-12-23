@@ -25,7 +25,28 @@ def test_v3_contracts_render_mode_sidebar_and_api_declarations() -> None:
     assert form_defaults["auto_max_points"] == 0
     assert form_defaults["reuse_p115disk"] is True
     assert form_defaults["reuse_p115strmhelper"] is True
+    assert form_defaults["default_target_dir"] == "/我的接收/Re0转存"
+    assert "movie_target_dir" not in form_defaults
+    assert "tv_target_dir" not in form_defaults
+    assert "anime_target_dir" not in form_defaults
+    assert "custom_target_dirs" not in form_defaults
     assert plugin.get_page() is None
+
+    # 兼容旧配置中的多余目录字段（安全忽略，不报错）
+    plugin.init_plugin(
+        {
+            "enabled": True,
+            "sidebar_nav_enabled": True,
+            "default_target_dir": "/临时",
+            "movie_target_dir": "/旧电影目录",
+            "tv_target_dir": "/旧剧集目录",
+        }
+    )
+    status = plugin.api_get_status()
+    assert status.data is not None
+    assert status.data.default_target_dir == "/临时"
+    assert len(status.data.preset_dirs) == 1
+    assert status.data.preset_dirs[0].path == "/临时"
 
     nav = plugin.get_sidebar_nav()
     assert len(nav) == 1
@@ -63,7 +84,7 @@ def test_paid_re0_transfer_requires_explicit_confirmation() -> None:
             success=True,
             share_code="sw3paidok",
             normalized_url="https://115cdn.com/s/sw3paidok?password=abcd",
-            target_dir="/我的接收/Re0转存/电影",
+            target_dir="/我的接收/Re0转存",
             target_cid=999,
             selected_count=1,
             message="已转存",

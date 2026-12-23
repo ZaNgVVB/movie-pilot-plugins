@@ -45,6 +45,7 @@ class PluginStatusData(BaseModel):
     auto_organize: bool = False
     sidebar_nav_enabled: bool = True
     credentials: CredentialStatus = Field(default_factory=CredentialStatus)
+    default_target_dir: str = "/我的接收/Re0转存"
     preset_dirs: List[PresetDirItem] = Field(default_factory=list)
     history_count: int = 0
     dedup_count: int = 0

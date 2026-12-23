@@ -78,7 +78,7 @@ class Re0Transfer115(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "ZaNgVVB"
     author_url = "https://github.com/ZaNgVVB"
     plugin_config_prefix = "re0transfer115_"
@@ -517,6 +517,7 @@ class Re0Transfer115(_PluginBase):
             auto_organize=self._cfg.auto_organize,
             sidebar_nav_enabled=self._cfg.sidebar_nav_enabled,
             credentials=cred,
+            default_target_dir=self._cfg.normalized_dir(self._cfg.default_target_dir),
             preset_dirs=[PresetDirItem(**item) for item in self._cfg.preset_dirs()],
             history_count=history_count,
             dedup_count=dedup_count,

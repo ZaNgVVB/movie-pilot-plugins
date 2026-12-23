@@ -38,12 +38,8 @@ class Re0TransferConfig(BaseModel):
     u115_cookie: str = ""
     p115_request_interval: float = Field(default=2.5, ge=0.5, le=30.0)
 
-    # 转存目标目录配置
+    # 转存目标目录配置（仅保留默认接收目录）
     default_target_dir: str = "/我的接收/Re0转存"
-    movie_target_dir: str = "/我的接收/Re0转存/电影"
-    tv_target_dir: str = "/我的接收/Re0转存/剧集"
-    anime_target_dir: str = "/我的接收/Re0转存/动漫"
-    custom_target_dirs: List[str] = Field(default_factory=list)
     auto_organize: bool = False
 
     # 积分安全守卫与自动订阅搜转配置
@@ -77,39 +73,21 @@ class Re0TransferConfig(BaseModel):
         category: Optional[str] = None,
         override_dir: Optional[str] = None,
     ) -> str:
-        """根据临时覆盖目录或媒体分类选择最终 115 接收目录。"""
+        """返回临时覆盖目录或默认接收目录。"""
+        _ = category
         if override_dir and override_dir.strip():
             return self.normalized_dir(override_dir)
-        cat = (category or "").strip().lower()
-        if cat in ("movie", "电影"):
-            return self.normalized_dir(self.movie_target_dir or self.default_target_dir)
-        if cat in ("tv", "剧集", "电视剧", "series"):
-            return self.normalized_dir(self.tv_target_dir or self.default_target_dir)
-        if cat in ("anime", "动漫", "动画"):
-            return self.normalized_dir(self.anime_target_dir or self.default_target_dir)
         return self.normalized_dir(self.default_target_dir)
 
     def preset_dirs(self) -> List[Dict[str, str]]:
-        """返回供前端快捷切换的预设目录列表（按路径去重保序）。"""
-        candidates = [
-            ("默认目录", "default", self.default_target_dir),
-            ("电影目录", "movie", self.movie_target_dir),
-            ("剧集目录", "tv", self.tv_target_dir),
-            ("动漫目录", "anime", self.anime_target_dir),
+        """返回默认接收目录单一项（兼容既有状态接口字段）。"""
+        return [
+            {
+                "label": "默认目录",
+                "key": "default",
+                "path": self.normalized_dir(self.default_target_dir),
+            }
         ]
-        for idx, custom in enumerate(self.custom_target_dirs or [], start=1):
-            if custom and custom.strip():
-                candidates.append((f"自定义目录 {idx}", f"custom_{idx}", custom))
-
-        result: List[Dict[str, str]] = []
-        seen: set[str] = set()
-        for label, key, raw_path in candidates:
-            path = self.normalized_dir(raw_path)
-            if path in seen:
-                continue
-            seen.add(path)
-            result.append({"label": label, "key": key, "path": path})
-        return result
 
     def quality_priority_tokens(self) -> List[str]:
         """解析画质与版本优先级关键词列表。"""
@@ -153,14 +131,7 @@ class Re0TransferConfig(BaseModel):
         for key, value in raw.items():
             if key not in known or value is None:
                 continue
-            if key == "custom_target_dirs" and isinstance(value, str):
-                filtered[key] = [
-                    line.strip()
-                    for line in value.replace("，", "\n").splitlines()
-                    if line.strip()
-                ]
-            else:
-                filtered[key] = value
+            filtered[key] = value
         return cls.model_validate(filtered)
 
 

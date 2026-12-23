@@ -29,6 +29,7 @@ export interface PluginStatusData {
   auto_organize: boolean
   sidebar_nav_enabled: boolean
   credentials: CredentialStatus
+  default_target_dir: string
   preset_dirs: PresetDirItem[]
   history_count: number
   dedup_count: number
@@ -211,10 +212,6 @@ export interface PluginConfigForm {
   u115_cookie: string
   p115_request_interval: number
   default_target_dir: string
-  movie_target_dir: string
-  tv_target_dir: string
-  anime_target_dir: string
-  custom_target_dirs: string[]
   auto_organize: boolean
   auto_subscribe_enabled: boolean
   auto_subscribe_cron: string

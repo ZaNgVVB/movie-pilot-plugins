@@ -115,13 +115,6 @@ const historyFilterOptions = [
   { title: '115 链接转存', value: 'share_link' },
 ]
 
-const presetDirOptions = computed(() =>
-  (statusData.value?.preset_dirs || []).map(item => ({
-    title: `${item.label} (${item.path})`,
-    value: item.path,
-  })),
-)
-
 function notify(type: 'success' | 'info' | 'warning' | 'error', msg: string) {
   bannerType.value = type
   bannerMessage.value = msg
@@ -150,11 +143,12 @@ async function loadStatus() {
     const res = await pluginApi.value.get<PluginStatusData>('status')
     if (res.success && res.data) {
       statusData.value = res.data
-      if (!re0TargetDir.value && res.data.preset_dirs.length > 0) {
-        re0TargetDir.value = res.data.preset_dirs[0].path
+      const defaultDir = res.data.default_target_dir || res.data.preset_dirs?.[0]?.path || '/我的接收/Re0转存'
+      if (!re0TargetDir.value) {
+        re0TargetDir.value = defaultDir
       }
-      if (!shareTargetDir.value && res.data.preset_dirs.length > 0) {
-        shareTargetDir.value = res.data.preset_dirs[0].path
+      if (!shareTargetDir.value) {
+        shareTargetDir.value = defaultDir
       }
       re0AutoOrganize.value = res.data.auto_organize
       shareAutoOrganize.value = res.data.auto_organize
@@ -241,11 +235,6 @@ async function selectMediaItem(item: Re0MediaItem) {
   selectedMedia.value = item
   resourcesLoading.value = true
   resourceList.value = []
-  // 自动切换到对应媒体分类目录
-  const preset = statusData.value?.preset_dirs.find(d => d.key === item.media_type)
-  if (preset) {
-    re0TargetDir.value = preset.path
-  }
   try {
     const res = await pluginApi.value.get<Re0ResourceListResponse>('re0/resources', {
       media_type: item.media_type,
@@ -695,10 +684,9 @@ onMounted(async () => {
           </div>
 
           <div class="re0-dir-bar">
-            <v-combobox
+            <v-text-field
               v-model="re0TargetDir"
-              :items="presetDirOptions.map(i => i.value)"
-              label="115 转存目标目录（可选预设或临时输入自定义路径）"
+              label="115 转存目标目录（默认使用设置的接收目录，可临时修改）"
               density="compact"
               variant="outlined"
               hide-details
@@ -880,10 +868,9 @@ onMounted(async () => {
               hide-details
               class="re0-code-input"
             />
-            <v-combobox
+            <v-text-field
               v-model="shareTargetDir"
-              :items="presetDirOptions.map(i => i.value)"
-              label="115 转存目标目录"
+              label="115 转存目标目录（默认使用设置的接收目录，可临时修改）"
               density="compact"
               variant="outlined"
               hide-details
