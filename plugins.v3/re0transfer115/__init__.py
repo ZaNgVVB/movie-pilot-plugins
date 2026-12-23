@@ -1,0 +1,897 @@
+"""Re0 115 转存助手（MoviePilot V3 插件主类）。
+
+功能概览：
+1. 通过 re0.me 网页 Cookie 会话检索影视并查看 115 资源列表，提供付费积分解锁二次确认后转存至 115 网盘。
+2. 优先复用已安装的 `P115Disk`（115网盘储存）运行时客户端/Cookie，其次兼容读取 `P115StrmHelper` Cookie，
+   并保留手动 115 Cookie 兜底配置。
+3. 支持输入单条或多行混排 115 分享链接+提取码，支持整包直转与预览文件树勾选子文件转存。
+4. 支持联动 MoviePilot 订阅定时/事件自动搜转（默认零积分消耗、幂等去重、不强行关闭 MP 订阅）。
+5. 提供 Vue 3 模块联邦前端页面与可选左侧导航栏全页入口。
+"""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from apscheduler.triggers.cron import CronTrigger
+
+from app import schemas as mp_schemas
+from app.schemas.types import EventType, MessageType
+from app.sdk import scheduler as scheduler_sdk
+from app.sdk.events import Event, eventmanager
+from app.sdk.logging import logger
+from app.sdk.plugin import _PluginBase
+
+from .config import DEFAULT_CRON, Re0TransferConfig
+from .p115_service import P115ServiceError, P115TransferService
+from .re0_client import (
+    Re0AuthError,
+    Re0ChallengeError,
+    Re0Error,
+    Re0WebClient,
+)
+from .schemas import (
+    BatchShareTransferResponse,
+    ClearHistoryRequest,
+    ClearHistoryResponse,
+    ConfigProbeResponse,
+    HistoryListResponse,
+    PluginStatusData,
+    PresetDirItem,
+    Re0MediaItem,
+    Re0ResourceListResponse,
+    Re0SearchResponse,
+    Re0TransferRequest,
+    Re0TransferResult,
+    ShareLinkParseRequest,
+    ShareLinkParseResponse,
+    SharePreviewRequest,
+    SharePreviewResponse,
+    ShareTransferRequest,
+    SingleShareTransferResult,
+    SubscribeSyncRunResponse,
+    TransferHistoryRecord,
+)
+from .share_links import extract_115_share_links, parse_single_share_link
+from .subscribe_sync import SubscribeAutoTransferEngine
+
+
+_HISTORY_KEY = "transfer_history"
+_DEDUP_KEY = "dedup_records"
+_MAX_HISTORY_RECORDS = 300
+_MAX_DEDUP_RECORDS = 1000
+
+
+class Re0Transfer115(_PluginBase):
+    """Re0 115 转存助手：re0.me 搜索转存、115 链接转存与 MP 订阅自动搜转。"""
+
+    # 插件元数据（plugin_version 须与 package.v3.json 及 history 首项严格一致）
+    plugin_name = "Re0 115 转存助手"
+    plugin_desc = (
+        "从 re0.me 搜索 115 资源并转存至 115 网盘，优先复用 P115Disk/P115StrmHelper 凭据，"
+        "支持 115 链接批量/选文件转存与 MP 订阅自动搜转。"
+    )
+    plugin_icon = (
+        "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
+        "refs/heads/v2/src/assets/images/misc/u115.png"
+    )
+    plugin_version = "1.0.0"
+    plugin_author = "ZaNgVVB"
+    author_url = "https://github.com/ZaNgVVB"
+    plugin_config_prefix = "re0transfer115_"
+    plugin_order = 50
+    auth_level = 1
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cfg: Re0TransferConfig = Re0TransferConfig()
+        self._data_lock = threading.Lock()
+        self._re0_client: Optional[Re0WebClient] = None
+        self._p115_service: Optional[P115TransferService] = None
+        self._sub_engine: Optional[SubscribeAutoTransferEngine] = None
+
+    def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
+        """初始化或热重载插件配置与实例级服务（支持重复调用）。"""
+        self.stop_service()
+        raw_config = config if isinstance(config, dict) else (self.get_config() or {})
+        self._cfg = Re0TransferConfig.from_raw(raw_config)
+
+        self._re0_client = Re0WebClient(self._cfg)
+        self._p115_service = P115TransferService(
+            self._cfg,
+            plugin_config_getter=self._safe_get_other_plugin_config,
+        )
+        self._sub_engine = SubscribeAutoTransferEngine(
+            self._cfg,
+            self._re0_client,
+            self._p115_service,
+            is_deduped=self._is_deduped,
+            record_transfer=self._record_transfer,
+            notifier=self._send_notify,
+        )
+
+        # 一次性“立即执行订阅巡检”开关：交给宿主一次性调度器，避免阻塞 init_plugin
+        if self._cfg.enabled and self._cfg.onlyonce:
+            self._schedule_once_job(
+                job_id="subscribe_sync_once",
+                func=self.run_subscribe_sync_job,
+                name=f"{self.plugin_name} 立即执行订阅巡检",
+                delay_seconds=3,
+            )
+            updated = dict(raw_config)
+            updated["onlyonce"] = False
+            self._cfg.onlyonce = False
+            self.update_config(updated)
+
+    def get_state(self) -> bool:
+        """返回当前插件是否处于启用状态。"""
+        return bool(self._cfg.enabled)
+
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """声明使用 Vue 3 模块联邦远程组件渲染。"""
+        return "vue", "dist/assets"
+
+    def get_sidebar_nav(self) -> List[Dict[str, Any]]:
+        """按配置将交互页面注册到 MoviePilot 主界面左侧导航栏。"""
+        if not self.get_state() or not self._cfg.sidebar_nav_enabled:
+            return []
+        return [
+            {
+                "nav_key": "main",
+                "title": "Re0 115 转存",
+                "icon": "mdi-cloud-download",
+                "section": "discovery",
+                "permission": "search",
+                "order": 30,
+            }
+        ]
+
+    @staticmethod
+    def get_command() -> List[Dict[str, Any]]:
+        """本插件以 Web 交互页与订阅联动为主，不注册聊天远程命令。"""
+        return []
+
+    def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+        """Vue 渲染模式下返回 `(None, 默认配置字典)`。"""
+        return None, Re0TransferConfig().to_default_dict()
+
+    def get_page(self) -> Optional[List[Dict[str, Any]]]:
+        """Vue 渲染模式下由远程 `./Page` 组件承载详情页。"""
+        return None
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        """启用且打开订阅自动搜转时，注册实例隔离的周期巡检任务。"""
+        if not self.get_state() or not self._cfg.auto_subscribe_enabled:
+            return []
+        cron_expr = (self._cfg.auto_subscribe_cron or DEFAULT_CRON).strip()
+        try:
+            trigger = CronTrigger.from_crontab(cron_expr)
+        except Exception:
+            logger.warning(f"【{self.plugin_name}】无效 Cron 表达式 {cron_expr!r}，已回退默认周期 {DEFAULT_CRON}")
+            trigger = CronTrigger.from_crontab(DEFAULT_CRON)
+        return [
+            {
+                "id": f"{self.__class__.__name__}.SubscribeSync",
+                "name": f"{self.plugin_name} 订阅自动搜转",
+                "trigger": trigger,
+                "func": self.run_subscribe_sync_job,
+                "kwargs": {},
+            }
+        ]
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        """声明 MoviePilot V3 后端 API（全部携带显式 response_model）。"""
+        return [
+            {
+                "path": "/status",
+                "endpoint": self.api_get_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询插件运行状态与 115 凭据复用情况",
+                "response_model": mp_schemas.Response[PluginStatusData],
+            },
+            {
+                "path": "/probe",
+                "endpoint": self.api_probe_connections,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "检测 115 与 re0.me 会话连通性",
+                "response_model": mp_schemas.Response[ConfigProbeResponse],
+            },
+            {
+                "path": "/re0/reset_circuit",
+                "endpoint": self.api_reset_re0_circuit,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重置 re0.me 风控熔断状态",
+                "response_model": mp_schemas.Response[PluginStatusData],
+            },
+            {
+                "path": "/re0/search",
+                "endpoint": self.api_re0_search,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "搜索 re0.me 影视条目（支持关键词或 TMDB ID）",
+                "response_model": mp_schemas.Response[Re0SearchResponse],
+            },
+            {
+                "path": "/re0/resources",
+                "endpoint": self.api_re0_resources,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "获取指定 TMDB 条目在 re0.me 的 115 资源列表（只读不扣分）",
+                "response_model": mp_schemas.Response[Re0ResourceListResponse],
+            },
+            {
+                "path": "/re0/transfer",
+                "endpoint": self.api_re0_transfer,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "解锁并转存单条 re0.me 115 资源（付费资源强制二次确认）",
+                "response_model": mp_schemas.Response[Re0TransferResult],
+            },
+            {
+                "path": "/share/parse",
+                "endpoint": self.api_parse_share_links,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "从单条或多行混排文案中提取 115 分享链接与提取码",
+                "response_model": mp_schemas.Response[ShareLinkParseResponse],
+            },
+            {
+                "path": "/share/preview",
+                "endpoint": self.api_preview_share,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "通过 share_snap 预览 115 分享目录树",
+                "response_model": mp_schemas.Response[SharePreviewResponse],
+            },
+            {
+                "path": "/share/transfer",
+                "endpoint": self.api_transfer_share,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "执行单条或批量 115 分享链接的整包或选文件转存",
+                "response_model": mp_schemas.Response[BatchShareTransferResponse],
+            },
+            {
+                "path": "/subscribe/run",
+                "endpoint": self.api_run_subscribe_sync,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即执行一次 MP 订阅自动搜转巡检",
+                "response_model": mp_schemas.Response[SubscribeSyncRunResponse],
+            },
+            {
+                "path": "/history",
+                "endpoint": self.api_get_history,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询转存历史与订阅命中记录",
+                "response_model": mp_schemas.Response[HistoryListResponse],
+            },
+            {
+                "path": "/history/clear",
+                "endpoint": self.api_clear_history,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清理历史记录或订阅去重记录",
+                "response_model": mp_schemas.Response[ClearHistoryResponse],
+            },
+        ]
+
+    @eventmanager.register(EventType.SubscribeAdded)
+    def on_subscribe_added(self, event: Event) -> None:
+        """监听新增订阅事件，在启用实时触发时延迟执行定向搜转。"""
+        if not (
+            self.get_state()
+            and self._cfg.auto_subscribe_enabled
+            and self._cfg.auto_subscribe_on_added
+        ):
+            return
+        data = event.event_data if isinstance(event.event_data, dict) else {}
+        tmdb_id = data.get("tmdbid") or data.get("media_id")
+        tmdb_str = str(tmdb_id).strip() if tmdb_id is not None and str(tmdb_id).strip().isdigit() else None
+        self._schedule_once_job(
+            job_id="subscribe_added_sync",
+            func=lambda tid=tmdb_str: self.run_subscribe_sync_job(only_tmdb_id=tid),
+            name=f"{self.plugin_name} 新增订阅即时搜转",
+            delay_seconds=5,
+        )
+
+    def stop_service(self) -> None:
+        """取消未执行的一次性任务并释放 115 客户端缓存。"""
+        remove_fn = getattr(scheduler_sdk, "remove_plugin_once_job", None)
+        if callable(remove_fn):
+            for job_id in ("subscribe_sync_once", "subscribe_added_sync"):
+                try:
+                    remove_fn(self.__class__.__name__, job_id)
+                except Exception:
+                    pass
+        if self._p115_service is not None:
+            self._p115_service.close()
+
+    # ------------------------------------------------------------------
+    # 内部辅助：服务懒初始化、跨插件配置读取、持久化去重与通知
+    # ------------------------------------------------------------------
+
+    def _ensure_services(self) -> Tuple[Re0WebClient, P115TransferService, SubscribeAutoTransferEngine]:
+        if self._re0_client is None:
+            self._re0_client = Re0WebClient(self._cfg)
+        if self._p115_service is None:
+            self._p115_service = P115TransferService(
+                self._cfg,
+                plugin_config_getter=self._safe_get_other_plugin_config,
+            )
+        if self._sub_engine is None:
+            self._sub_engine = SubscribeAutoTransferEngine(
+                self._cfg,
+                self._re0_client,
+                self._p115_service,
+                is_deduped=self._is_deduped,
+                record_transfer=self._record_transfer,
+                notifier=self._send_notify,
+            )
+        return self._re0_client, self._p115_service, self._sub_engine
+
+    def _safe_get_other_plugin_config(self, plugin_id: str) -> Dict[str, Any]:
+        """只读获取其他插件配置（供复用 P115Disk / P115StrmHelper Cookie）。"""
+        try:
+            data = self.get_config(plugin_id)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _schedule_once_job(
+        self,
+        *,
+        job_id: str,
+        func: Any,
+        name: str,
+        delay_seconds: int = 3,
+    ) -> None:
+        add_fn = getattr(scheduler_sdk, "add_plugin_once_job", None)
+        if callable(add_fn):
+            try:
+                add_fn(
+                    self.__class__.__name__,
+                    job_id,
+                    func,
+                    name,
+                    delay_seconds=delay_seconds,
+                )
+            except Exception as exc:
+                logger.warning(f"【{self.plugin_name}】注册一次性任务 {job_id} 失败: {exc}")
+
+    def _send_notify(self, title: str, text: str) -> None:
+        if not self._cfg.notify:
+            return
+        try:
+            self.post_message(
+                mtype=MessageType.Plugin,
+                title=title,
+                text=text,
+            )
+        except Exception as exc:
+            logger.debug(f"【{self.plugin_name}】发送通知失败: {exc}")
+
+    def _load_history_raw(self) -> List[Dict[str, Any]]:
+        data = self.get_data(_HISTORY_KEY)
+        return list(data) if isinstance(data, list) else []
+
+    def _load_dedup_raw(self) -> Dict[str, Dict[str, Any]]:
+        data = self.get_data(_DEDUP_KEY)
+        return dict(data) if isinstance(data, dict) else {}
+
+    def _is_deduped(self, media_identity: str, slug: str) -> bool:
+        with self._data_lock:
+            dedup = self._load_dedup_raw()
+        if slug and f"slug:{slug}" in dedup:
+            return True
+        if media_identity and not slug and f"sub:{media_identity}" in dedup:
+            return True
+        return False
+
+    def _record_transfer(
+        self,
+        *,
+        source: str,
+        title: str,
+        media_type: str = "",
+        media_identity: str = "",
+        slug: str = "",
+        share_code: str = "",
+        unlock_points: int = 0,
+        target_dir: str = "",
+        status: str = "success",
+        message: str = "",
+        organized: bool = False,
+    ) -> TransferHistoryRecord:
+        record = TransferHistoryRecord(
+            id=uuid.uuid4().hex[:12],
+            created_at=datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+            source=source,  # type: ignore[arg-type]
+            title=title or share_code or slug or "未命名任务",
+            media_type=media_type,
+            media_identity=media_identity,
+            slug=slug,
+            share_code=share_code,
+            unlock_points=max(0, int(unlock_points)),
+            target_dir=target_dir,
+            status=status,  # type: ignore[arg-type]
+            message=message,
+            organized=bool(organized),
+        )
+        with self._data_lock:
+            history = self._load_history_raw()
+            history.insert(0, record.model_dump())
+            if len(history) > _MAX_HISTORY_RECORDS:
+                history = history[:_MAX_HISTORY_RECORDS]
+            self.save_data(_HISTORY_KEY, history)
+
+            if status == "success":
+                dedup = self._load_dedup_raw()
+                stamp = {
+                    "created_at": record.created_at,
+                    "share_code": share_code,
+                    "target_dir": target_dir,
+                    "title": record.title,
+                }
+                if slug:
+                    dedup[f"slug:{slug}"] = stamp
+                if media_identity and source == "re0_subscribe":
+                    dedup[f"sub:{media_identity}"] = stamp
+                if share_code:
+                    dedup[f"share:{share_code}"] = stamp
+                if len(dedup) > _MAX_DEDUP_RECORDS:
+                    # 按插入顺序裁剪最旧键
+                    overflow = len(dedup) - _MAX_DEDUP_RECORDS
+                    for old_key in list(dedup.keys())[:overflow]:
+                        dedup.pop(old_key, None)
+                self.save_data(_DEDUP_KEY, dedup)
+        return record
+
+    def _search_via_mp_mediachain(self, query: str, search_type: str) -> List[Re0MediaItem]:
+        """当 re0.me 搜索页未内联结果时，借助 MP 宿主 MediaChain 搜索补全 TMDB 列表。"""
+        try:
+            from app.chain.media import MediaChain
+
+            _, medias = MediaChain().search(title=query)
+        except Exception:
+            return []
+
+        items: List[Re0MediaItem] = []
+        seen: set[Tuple[str, str]] = set()
+        for media in medias or []:
+            tmdb_id = getattr(media, "tmdb_id", None) or getattr(media, "media_id", None)
+            if tmdb_id is None or not str(tmdb_id).isdigit():
+                continue
+            raw_type = str(getattr(getattr(media, "type", None), "value", getattr(media, "type", "")) or "").lower()
+            mtype = "tv" if raw_type in ("电视剧", "tv", "series") else "movie"
+            if search_type == "movie" and mtype != "movie":
+                continue
+            if search_type == "tv" and mtype != "tv":
+                continue
+            key = (mtype, str(tmdb_id))
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(
+                Re0MediaItem(
+                    tmdb_id=str(tmdb_id),
+                    media_type=mtype,  # type: ignore[arg-type]
+                    media_source="themoviedb",
+                    title=str(getattr(media, "title", "") or f"TMDB #{tmdb_id}"),
+                    original_title=str(getattr(media, "original_title", "") or ""),
+                    year=str(getattr(media, "year", "") or ""),
+                    poster=str(getattr(media, "poster_path", "") or ""),
+                    overview=str(getattr(media, "overview", "") or ""),
+                    source_hint="moviepilot_tmdb",
+                )
+            )
+            if len(items) >= 20:
+                break
+        return items
+
+    def _build_status_data(self) -> PluginStatusData:
+        re0_client, p115_service, _ = self._ensure_services()
+        cred = p115_service.inspect_credential_status(
+            re0_cookie_configured=bool((self._cfg.re0_cookie or "").strip()),
+            re0_base_url=self._cfg.normalized_base_url(),
+            re0_circuit_open=re0_client.circuit_open,
+            re0_circuit_reason=re0_client.circuit_reason,
+        )
+        with self._data_lock:
+            history_count = len(self._load_history_raw())
+            dedup_count = len(self._load_dedup_raw())
+        return PluginStatusData(
+            enabled=self.get_state(),
+            plugin_id=self.__class__.__name__,
+            plugin_version=self.plugin_version,
+            auto_subscribe_enabled=self._cfg.auto_subscribe_enabled,
+            auto_max_points=self._cfg.auto_max_points,
+            auto_organize=self._cfg.auto_organize,
+            sidebar_nav_enabled=self._cfg.sidebar_nav_enabled,
+            credentials=cred,
+            preset_dirs=[PresetDirItem(**item) for item in self._cfg.preset_dirs()],
+            history_count=history_count,
+            dedup_count=dedup_count,
+        )
+
+    def run_subscribe_sync_job(self, only_tmdb_id: Optional[str] = None) -> SubscribeSyncRunResponse:
+        """供定时任务与一次性任务调用的订阅自动搜转入口。"""
+        _, _, sub_engine = self._ensure_services()
+        result = sub_engine.run_sync(only_tmdb_id=only_tmdb_id)
+        logger.info(f"【{self.plugin_name}】{result.message}")
+        return result
+
+    # ------------------------------------------------------------------
+    # MoviePilot V3 后端 API 实现
+    # ------------------------------------------------------------------
+
+    def api_get_status(self) -> mp_schemas.Response[PluginStatusData]:
+        """返回插件状态、凭据复用来源与预设目录列表。"""
+        return mp_schemas.Response(success=True, message="", data=self._build_status_data())
+
+    def api_probe_connections(self) -> mp_schemas.Response[ConfigProbeResponse]:
+        """执行 115 与 re0.me 的只读连通性检查。"""
+        re0_client, p115_service, _ = self._ensure_services()
+        p115_res = p115_service.probe_connection()
+        re0_res = re0_client.probe_session()
+        return mp_schemas.Response(
+            success=True,
+            message="",
+            data=ConfigProbeResponse(p115=p115_res, re0=re0_res),
+        )
+
+    def api_reset_re0_circuit(self) -> mp_schemas.Response[PluginStatusData]:
+        """手动解除 re0.me 风控熔断状态。"""
+        re0_client, _, _ = self._ensure_services()
+        re0_client.reset_circuit()
+        return mp_schemas.Response(
+            success=True,
+            message="已重置 re0.me 熔断状态",
+            data=self._build_status_data(),
+        )
+
+    def api_re0_search(
+        self,
+        query: str = "",
+        search_type: str = "multi",
+        page: int = 1,
+    ) -> mp_schemas.Response[Re0SearchResponse]:
+        """搜索 re0.me 影视条目；未命中返回 success=True + 空列表。"""
+        keyword = (query or "").strip()
+        if not keyword:
+            return mp_schemas.Response(
+                success=True,
+                message="",
+                data=Re0SearchResponse(query="", search_type=search_type, items=[]),
+            )
+
+        re0_client, _, _ = self._ensure_services()
+        warning = ""
+        used_mp_fallback = False
+        try:
+            items = re0_client.search_media(keyword, search_type=search_type, page=page)
+        except (Re0ChallengeError, Re0AuthError) as exc:
+            self._send_notify(f"{self.plugin_name}：re0.me 搜索受阻", str(exc))
+            return mp_schemas.Response(success=False, message=str(exc), data=None)
+        except Re0Error as exc:
+            warning = str(exc)
+            items = []
+
+        if not items:
+            fallback_items = self._search_via_mp_mediachain(keyword, search_type=search_type)
+            if fallback_items:
+                items = fallback_items
+                used_mp_fallback = True
+                if not warning:
+                    warning = "re0.me 搜索页未直接返回条目，已使用 MoviePilot TMDB 搜索补全；点击条目可拉取 re0.me 115 资源"
+
+        return mp_schemas.Response(
+            success=True,
+            message="",
+            data=Re0SearchResponse(
+                query=keyword,
+                search_type=search_type,
+                items=items,
+                used_mp_fallback=used_mp_fallback,
+                warning=warning,
+            ),
+        )
+
+    def api_re0_resources(
+        self,
+        media_type: str,
+        tmdb_id: str,
+    ) -> mp_schemas.Response[Re0ResourceListResponse]:
+        """只读拉取指定 TMDB 作品在 re0.me 的 115 资源列表（绝不自动解锁扣分）。"""
+        mtype = (media_type or "").strip().lower()
+        tid = (tmdb_id or "").strip()
+        if mtype not in ("movie", "tv") or not tid.isdigit():
+            return mp_schemas.Response(
+                success=False,
+                message="参数错误：media_type 必须为 movie 或 tv，tmdb_id 必须为数字",
+                data=None,
+            )
+
+        re0_client, _, _ = self._ensure_services()
+        try:
+            resources = re0_client.get_resources(mtype, tid)
+        except (Re0ChallengeError, Re0AuthError) as exc:
+            self._send_notify(f"{self.plugin_name}：re0.me 会话异常", str(exc))
+            return mp_schemas.Response(success=False, message=str(exc), data=None)
+        except Re0Error as exc:
+            return mp_schemas.Response(success=False, message=str(exc), data=None)
+
+        with self._data_lock:
+            dedup = self._load_dedup_raw()
+        for res in resources:
+            res.already_transferred = f"slug:{res.slug}" in dedup
+
+        return mp_schemas.Response(
+            success=True,
+            message="",
+            data=Re0ResourceListResponse(
+                media_type=mtype,  # type: ignore[arg-type]
+                tmdb_id=tid,
+                resources=resources,
+            ),
+        )
+
+    def api_re0_transfer(
+        self,
+        payload: Re0TransferRequest,
+    ) -> mp_schemas.Response[Re0TransferResult]:
+        """解锁并转存单条 re0.me 115 资源，付费积分资源强制要求 `confirm_paid=True`。"""
+        re0_client, p115_service, _ = self._ensure_services()
+
+        if payload.unlock_points > 0 and not payload.confirm_paid:
+            return mp_schemas.Response(
+                success=True,
+                message=f"该资源需要消耗 {payload.unlock_points} 积分，请二次确认后再解锁转存",
+                data=Re0TransferResult(
+                    status="confirmation_required",
+                    slug=payload.slug,
+                    title=payload.title,
+                    unlock_points=payload.unlock_points,
+                    requires_confirmation=True,
+                    detail="付费积分资源需要显式二次确认",
+                ),
+            )
+
+        if payload.direct_share_url:
+            parsed_direct = parse_single_share_link(payload.direct_share_url)
+            if not parsed_direct:
+                return mp_schemas.Response(success=False, message="提供的直链不是有效的 115 分享链接", data=None)
+            share_url = parsed_direct.normalized_url
+            receive_code = parsed_direct.receive_code
+            already_owned = True
+        else:
+            try:
+                outcome = re0_client.unlock_resource(payload.slug)
+                share_url = outcome.share_url
+                receive_code = outcome.receive_code
+                already_owned = outcome.already_owned
+            except (Re0ChallengeError, Re0AuthError) as exc:
+                self._send_notify(f"{self.plugin_name}：re0.me 解锁受阻", str(exc))
+                return mp_schemas.Response(success=False, message=str(exc), data=None)
+            except Re0Error as exc:
+                return mp_schemas.Response(success=False, message=str(exc), data=None)
+
+        category = payload.category or (
+            payload.media_type if payload.media_type != "default" else None
+        )
+        transfer_res = p115_service.transfer_share(
+            share_url,
+            receive_code=receive_code,
+            target_dir=payload.target_dir,
+            category=category,
+            auto_organize=payload.auto_organize,
+        )
+
+        media_identity = (
+            f"themoviedb:{payload.tmdb_id}"
+            if payload.tmdb_id
+            else ""
+        )
+        spent_points = 0 if already_owned else payload.unlock_points
+        self._record_transfer(
+            source="re0_manual",
+            title=payload.title or payload.slug,
+            media_type=payload.media_type,
+            media_identity=media_identity,
+            slug=payload.slug,
+            share_code=transfer_res.share_code,
+            unlock_points=spent_points,
+            target_dir=transfer_res.target_dir,
+            status="success" if transfer_res.success else "failed",
+            message=transfer_res.message,
+            organized=transfer_res.organized,
+        )
+
+        if not transfer_res.success:
+            return mp_schemas.Response(
+                success=False,
+                message=transfer_res.message,
+                data=Re0TransferResult(
+                    status="failed",
+                    slug=payload.slug,
+                    title=payload.title,
+                    unlock_points=spent_points,
+                    already_owned=already_owned,
+                    share_code=transfer_res.share_code,
+                    target_dir=transfer_res.target_dir,
+                    detail=transfer_res.message,
+                ),
+            )
+
+        return mp_schemas.Response(
+            success=True,
+            message=transfer_res.message,
+            data=Re0TransferResult(
+                status="transferred",
+                slug=payload.slug,
+                title=payload.title,
+                unlock_points=spent_points,
+                already_owned=already_owned,
+                share_code=transfer_res.share_code,
+                target_dir=transfer_res.target_dir,
+                target_cid=transfer_res.target_cid,
+                organized=transfer_res.organized,
+                detail=transfer_res.message,
+            ),
+        )
+
+    def api_parse_share_links(
+        self,
+        payload: ShareLinkParseRequest,
+    ) -> mp_schemas.Response[ShareLinkParseResponse]:
+        """从单行或多行混合文案中提取 115 分享链接与提取码。"""
+        items, invalid_lines = extract_115_share_links(payload.text)
+        return mp_schemas.Response(
+            success=True,
+            message="",
+            data=ShareLinkParseResponse(items=items, invalid_lines=invalid_lines),
+        )
+
+    def api_preview_share(
+        self,
+        payload: SharePreviewRequest,
+    ) -> mp_schemas.Response[SharePreviewResponse]:
+        """预览单条 115 分享链接的目录文件树。"""
+        _, p115_service, _ = self._ensure_services()
+        try:
+            preview = p115_service.preview_share(
+                payload.url,
+                receive_code=payload.receive_code,
+                cid=payload.cid,
+                limit=payload.limit,
+                offset=payload.offset,
+            )
+            return mp_schemas.Response(success=True, message="", data=preview)
+        except P115ServiceError as exc:
+            return mp_schemas.Response(success=False, message=str(exc), data=None)
+
+    def api_transfer_share(
+        self,
+        payload: ShareTransferRequest,
+    ) -> mp_schemas.Response[BatchShareTransferResponse]:
+        """执行单条选文件转存或多行批量 115 分享链接整包转存。"""
+        _, p115_service, _ = self._ensure_services()
+        targets: List[Tuple[str, str, List[str]]] = []
+
+        if payload.url and payload.url.strip():
+            parsed = parse_single_share_link(payload.url, receive_code=payload.receive_code)
+            if not parsed:
+                return mp_schemas.Response(
+                    success=False,
+                    message="输入的 URL 不是有效的 115 分享链接（支持 115.com / 115cdn.com / anxia.com）",
+                    data=None,
+                )
+            targets.append((parsed.normalized_url, parsed.receive_code, list(payload.file_ids or [])))
+        else:
+            parsed_items, _ = extract_115_share_links(payload.text)
+            if not parsed_items:
+                return mp_schemas.Response(
+                    success=False,
+                    message="未在输入文本中识别到有效的 115 分享链接",
+                    data=None,
+                )
+            for idx, item in enumerate(parsed_items):
+                # 仅在单条链接时应用精确 file_ids，多条批量链接统一整包转存
+                fids = list(payload.file_ids or []) if len(parsed_items) == 1 and idx == 0 else []
+                targets.append((item.normalized_url, item.receive_code, fids))
+
+        results: List[SingleShareTransferResult] = []
+        succeeded = 0
+        failed = 0
+        for share_url, receive_code, fids in targets:
+            res = p115_service.transfer_share(
+                share_url,
+                receive_code=receive_code,
+                file_ids=fids,
+                target_dir=payload.target_dir,
+                category=payload.category,
+                auto_organize=payload.auto_organize,
+            )
+            results.append(res)
+            if res.success:
+                succeeded += 1
+            else:
+                failed += 1
+            self._record_transfer(
+                source="share_link",
+                title=f"115 分享 {res.share_code}" if res.share_code else "115 分享链接",
+                share_code=res.share_code,
+                target_dir=res.target_dir,
+                status="success" if res.success else "failed",
+                message=res.message,
+                organized=res.organized,
+            )
+
+        summary = f"共处理 {len(results)} 条：成功 {succeeded} 条，失败 {failed} 条"
+        return mp_schemas.Response(
+            success=(failed == 0),
+            message=summary,
+            data=BatchShareTransferResponse(
+                total=len(results),
+                succeeded=succeeded,
+                failed=failed,
+                results=results,
+            ),
+        )
+
+    def api_run_subscribe_sync(self) -> mp_schemas.Response[SubscribeSyncRunResponse]:
+        """手动立即触发一次 MoviePilot 订阅自动搜转。"""
+        result = self.run_subscribe_sync_job()
+        return mp_schemas.Response(
+            success=not result.circuit_broken,
+            message=result.message,
+            data=result,
+        )
+
+    def api_get_history(
+        self,
+        limit: int = 50,
+        source: str = "",
+    ) -> mp_schemas.Response[HistoryListResponse]:
+        """分页读取插件历史转存与订阅命中记录。"""
+        safe_limit = max(1, min(int(limit), _MAX_HISTORY_RECORDS))
+        with self._data_lock:
+            raw_items = self._load_history_raw()
+
+        if source:
+            raw_items = [item for item in raw_items if item.get("source") == source]
+
+        records = [TransferHistoryRecord.model_validate(item) for item in raw_items[:safe_limit]]
+        return mp_schemas.Response(
+            success=True,
+            message="",
+            data=HistoryListResponse(total=len(raw_items), items=records),
+        )
+
+    def api_clear_history(
+        self,
+        payload: Optional[ClearHistoryRequest] = None,
+    ) -> mp_schemas.Response[ClearHistoryResponse]:
+        """清理历史展示记录和/或订阅幂等去重记录。"""
+        req = payload or ClearHistoryRequest()
+        with self._data_lock:
+            if req.clear_history:
+                self.save_data(_HISTORY_KEY, [])
+            if req.clear_dedup:
+                self.save_data(_DEDUP_KEY, {})
+        return mp_schemas.Response(
+            success=True,
+            message="已清理选定记录",
+            data=ClearHistoryResponse(
+                cleared_history=bool(req.clear_history),
+                cleared_dedup=bool(req.clear_dedup),
+            ),
+        )

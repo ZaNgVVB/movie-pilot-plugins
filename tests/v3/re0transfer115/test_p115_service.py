@@ -1,0 +1,183 @@
+"""测试 115 凭据复用优先级、目录树预览、整包与选文件转存及错误处理。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+from app.plugins.re0transfer115.config import Re0TransferConfig
+from app.plugins.re0transfer115.p115_service import (
+    P115ServiceError,
+    P115TransferService,
+    classify_115_error,
+)
+
+
+class _Fake115Client:
+    def __init__(self, label: str = "fake") -> None:
+        self.label = label
+        self.closed = False
+        self.received_payloads: List[Dict[str, Any]] = []
+        self.snap_calls: List[Dict[str, Any]] = []
+        self.mkdir_calls: List[Dict[str, Any]] = []
+        self.next_receive_resp: Dict[str, Any] = {"state": True}
+
+    def close(self) -> None:
+        self.closed = True
+
+    def user_info(self) -> Dict[str, Any]:
+        return {"state": True, "data": {"user_name": "tester"}}
+
+    def fs_dir_getid(self, path: str) -> Dict[str, Any]:
+        if path == "/我的接收":
+            return {"state": True, "id": 100}
+        return {"state": False, "id": 0}
+
+    def fs_mkdir(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self.mkdir_calls.append(payload)
+        return {"state": True, "cid": 200 + len(self.mkdir_calls)}
+
+    def share_snap(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self.snap_calls.append(payload)
+        return {
+            "state": True,
+            "data": {
+                "count": 2,
+                "shareinfo": {"share_title": "沙丘2 4K", "file_size": 1024 * 1024 * 500},
+                "list": [
+                    {"cid": "9001", "n": "正片目录", "s": 0},
+                    {"fid": "9002", "cid": "0", "n": "Dune2.mkv", "s": 1024 * 1024 * 500, "sha": "ABC"},
+                ],
+            },
+        }
+
+    def share_receive(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self.received_payloads.append(payload)
+        return self.next_receive_resp
+
+
+class _FakeP115DiskPlugin:
+    def __init__(self, client: _Fake115Client, enabled: bool = True) -> None:
+        self._client = client
+        self._enabled = enabled
+        self._disk_name = "115网盘Plus"
+        self.folder_calls: List[Path] = []
+
+    def get_state(self) -> bool:
+        return self._enabled
+
+    def get_folder(self, storage: str, path: Path) -> Any:
+        assert storage == self._disk_name
+        self.folder_calls.append(path)
+        return type("FileItem", (), {"fileid": "778899", "path": path.as_posix()})()
+
+
+def test_credential_reuse_priority_chain() -> None:
+    runtime_client = _Fake115Client("p115disk_runtime")
+    p115disk_plugin = _FakeP115DiskPlugin(runtime_client, enabled=True)
+    built_cookies: List[str] = []
+
+    def factory(cookie: str) -> _Fake115Client:
+        built_cookies.append(cookie)
+        return _Fake115Client(cookie)
+
+    plugin_configs = {
+        "P115Disk": {"cookie": "UID=from_disk"},
+        "P115StrmHelper": {"cookies": "UID=from_strmhelper"},
+    }
+    cfg = Re0TransferConfig(u115_cookie="UID=from_manual", p115_request_interval=0.5)
+
+    # 1. P115Disk 运行时优先
+    svc = P115TransferService(
+        cfg,
+        plugin_config_getter=lambda pid: plugin_configs.get(pid, {}),
+        running_plugins_getter=lambda: {"P115Disk": p115disk_plugin},
+        client_factory=factory,
+    )
+    h1 = svc.resolve_handle()
+    assert h1.source == "p115disk_runtime"
+    assert h1.client is runtime_client
+    assert h1.borrowed is True
+
+    # close() 不得关闭借用自 P115Disk 的客户端
+    svc.close()
+    assert runtime_client.closed is False
+
+    # 2. P115Disk 停用 -> 降级读取 P115Disk 配置 cookie
+    p115disk_plugin._enabled = False
+    svc.update_config(cfg)
+    h2 = svc.resolve_handle()
+    assert h2.source == "p115disk_config"
+    assert built_cookies[-1] == "UID=from_disk"
+
+    # 3. P115Disk 配置为空 -> 兼容读取 P115StrmHelper 的复数键 cookies
+    plugin_configs["P115Disk"] = {}
+    h3 = svc.resolve_handle()
+    assert h3.source == "p115strmhelper_config"
+    assert built_cookies[-1] == "UID=from_strmhelper"
+
+    # 4. P115StrmHelper 也为空 -> 回退手动 u115_cookie
+    plugin_configs["P115StrmHelper"] = {}
+    h4 = svc.resolve_handle()
+    assert h4.source == "manual_cookie"
+    assert built_cookies[-1] == "UID=from_manual"
+
+    # 5. 全无凭据 -> 报错
+    svc.update_config(Re0TransferConfig(u115_cookie="", p115_request_interval=0.5))
+    with pytest.raises(P115ServiceError) as exc_info:
+        svc.resolve_handle()
+    assert exc_info.value.error_code == "missing_credentials"
+
+
+def test_preview_whole_and_selective_transfer_and_organize() -> None:
+    runtime_client = _Fake115Client("runtime")
+    p115disk_plugin = _FakeP115DiskPlugin(runtime_client, enabled=True)
+    organized_calls: List[tuple[str, str]] = []
+
+    cfg = Re0TransferConfig(p115_request_interval=0.5, auto_organize=False)
+    svc = P115TransferService(
+        cfg,
+        running_plugins_getter=lambda: {"P115Disk": p115disk_plugin},
+        organize_trigger=lambda disk, path: organized_calls.append((disk, path)) or True,
+    )
+    svc._stop_event.wait = lambda timeout=0: False  # type: ignore[method-assign]
+
+    preview = svc.preview_share("https://115cdn.com/s/sw3demo1?password=abcd")
+    assert preview.share_title == "沙丘2 4K"
+    assert len(preview.items) == 2
+    assert preview.items[0].is_dir is True
+    assert preview.items[1].is_dir is False
+
+    # 整包转存（默认不触发整理）
+    whole_res = svc.transfer_share(
+        "https://115cdn.com/s/sw3demo1?password=abcd",
+        category="movie",
+    )
+    assert whole_res.success is True
+    assert whole_res.target_cid == 778899
+    assert whole_res.selected_count == 2
+    assert whole_res.organized is False
+    assert runtime_client.received_payloads[-1]["file_id"] == "9001,9002"
+    assert len(organized_calls) == 0
+
+    # 仅转存勾选子文件 + 显式开启转存后整理
+    sel_res = svc.transfer_share(
+        "https://115cdn.com/s/sw3demo1?password=abcd",
+        file_ids=["9002"],
+        target_dir="/我的接收/自定义",
+        auto_organize=True,
+    )
+    assert sel_res.success is True
+    assert sel_res.selected_count == 1
+    assert sel_res.organized is True
+    assert runtime_client.received_payloads[-1]["file_id"] == "9002"
+    assert organized_calls == [("115网盘Plus", "/我的接收/自定义")]
+
+
+def test_error_classification() -> None:
+    assert classify_115_error({"state": False, "errno": 99, "error": "请重新登录"})[0] == "cookie_expired"
+    assert classify_115_error({"state": False, "error": "访问码错误"})[0] == "invalid_receive_code"
+    assert classify_115_error({"state": False, "error": "该分享已取消分享"})[0] == "share_expired"
+    assert classify_115_error({"state": False, "error": "操作频繁，请稍后"})[0] == "rate_limited"

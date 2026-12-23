@@ -1,0 +1,903 @@
+"""re0.me 网页 Cookie 会话协议适配层。
+
+职责：
+1. 通过网页 Cookie 会话拉取 re0.me 搜索页、TMDB 详情页（`/tmdb/{movie|tv}/{tmdb_id}`）
+   和 115 资源详情/解锁页（`/resource/115/{slug}`）。
+2. 纯 Python 解析 Next.js App Router `__next_f` RSC 数据分片与 JSON 响应，不依赖脆弱的
+   构建哈希或 Server Action ID。
+3. 严格区分「未命中」「Cookie 失效」「站点风控/人机校验」——遇到 Cloudflare / Turnstile /
+   验证码立即熔断并抛出明确异常，绝不尝试绕过反爬或死循环请求。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlencode, urlsplit
+
+try:
+    import httpx2 as _httpx
+except ImportError:  # pragma: no cover - 离线测试环境回退标准 httpx
+    import httpx as _httpx  # type: ignore[no-redef]
+
+from .config import Re0TransferConfig
+from .schemas import Re0MediaItem, Re0ResourceItem
+from .share_links import extract_115_share_links, parse_single_share_link
+
+
+class Re0Error(Exception):
+    """re0.me 协议层基础异常。"""
+
+
+class Re0AuthError(Re0Error):
+    """re0.me Cookie 未配置或登录态已失效。"""
+
+
+class Re0ChallengeError(Re0Error):
+    """触发 Cloudflare / 人机验证或频率风控，需立即熔断。"""
+
+
+class Re0UnlockUnavailableError(Re0Error):
+    """当前资源需要交互式解锁但运行环境未启用或不支持浏览器上下文。"""
+
+
+@dataclass
+class Re0UnlockOutcome:
+    """re0.me 资源解锁结果。"""
+
+    share_url: str
+    already_owned: bool = False
+    receive_code: str = ""
+
+
+_NEXT_F_PUSH_PATTERN = re.compile(
+    r"self\.__next_f\.push\(\s*(\[[\s\S]*?\])\s*\)",
+    re.MULTILINE,
+)
+_SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+_RESOURCE_HREF_PATTERN = re.compile(r"^/resource/115/([A-Za-z0-9_-]+)/?$")
+_TMDB_LINK_PATTERN = re.compile(r"/tmdb/(movie|tv)/(\d+)")
+_TMDB_QUERY_PREFIX_PATTERN = re.compile(
+    r"^(?:(movie|tv)\s*[:：/]\s*)?(\d{2,10})$",
+    re.IGNORECASE,
+)
+
+_CF_SIGNALS = (
+    "just a moment...",
+    "cf-turnstile",
+    "challenges.cloudflare.com",
+    "attention required! | cloudflare",
+    "verify you are human",
+    "checking if the site connection is secure",
+)
+_LOGIN_SIGNALS = (
+    "/login",
+    "请先登录",
+    "登录后查看",
+    "未登录",
+    "sign in to continue",
+)
+
+
+def extract_resource_slug(href: str) -> Optional[str]:
+    """从 `/resource/115/{slug}` 或完整 URL 中提取合法资源 slug。"""
+    if not href or not isinstance(href, str):
+        return None
+    try:
+        parsed = urlsplit(href.strip())
+    except ValueError:
+        return None
+    if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if parsed.netloc and parsed.hostname not in ("re0.me", "www.re0.me", "hdhive.com"):
+        return None
+    match = _RESOURCE_HREF_PATTERN.match(parsed.path or "")
+    return match.group(1) if match else None
+
+
+def extract_next_f_chunks_from_html(html: str) -> List[str]:
+    """从 Next.js SSR HTML 中提取所有 `self.__next_f.push([1, "..."])` 文本分片。"""
+    if not html:
+        return []
+    chunks: List[str] = []
+    for raw_array in _NEXT_F_PUSH_PATTERN.findall(html):
+        try:
+            payload = json.loads(raw_array)
+        except (ValueError, TypeError):
+            continue
+        if (
+            isinstance(payload, list)
+            and len(payload) >= 2
+            and payload[0] == 1
+            and isinstance(payload[1], str)
+        ):
+            chunks.append(payload[1])
+    return chunks
+
+
+def _parse_rsc_records(chunks: List[str]) -> Dict[str, Any]:
+    """将 Next.js RSC Flight 行流解析为 `{hex_id: parsed_json}` 索引。"""
+    records: Dict[str, Any] = {}
+    for line in "".join(chunks).splitlines():
+        key, sep, value = line.partition(":")
+        if not sep or not re.fullmatch(r"[0-9a-fA-F]+", key):
+            continue
+        try:
+            records[key] = json.loads(value)
+        except (ValueError, TypeError):
+            continue
+    return records
+
+
+def _resolve_rsc_ref(
+    value: Any,
+    records: Dict[str, Any],
+    unresolved: object,
+    seen: Optional[Set[str]] = None,
+) -> Any:
+    """递归解析 Flight `$hex` 引用并防止循环引用。"""
+    if isinstance(value, str) and re.fullmatch(r"\$[0-9a-fA-F]+", value):
+        ref_key = value[1:]
+        visited = seen or set()
+        if ref_key in records and ref_key not in visited:
+            return _resolve_rsc_ref(records[ref_key], records, unresolved, visited | {ref_key})
+        return unresolved
+    return value
+
+
+def _normalize_resource_row(row: Any) -> Optional[Re0ResourceItem]:
+    """把 re0.me 原始资源行规范化为 `Re0ResourceItem`（只保留 115 网盘资源）。"""
+    if not isinstance(row, dict):
+        return None
+    website = row.get("website") or row.get("pan_type")
+    if website is not None and str(website) != "115":
+        return None
+
+    href = row.get("href")
+    slug = extract_resource_slug(href) if isinstance(href, str) else None
+    if not slug:
+        raw_slug = row.get("slug")
+        if isinstance(raw_slug, str) and _SLUG_PATTERN.fullmatch(raw_slug):
+            slug = raw_slug
+            href = f"/resource/115/{slug}"
+        else:
+            return None
+
+    user_raw = row.get("user")
+    if isinstance(user_raw, dict):
+        username = str(user_raw.get("nickname") or user_raw.get("username") or "").strip()
+    else:
+        username = str(user_raw or "").strip()
+
+    raw_points = row.get("unlock_points")
+    if raw_points is None:
+        raw_points = row.get("points", 0)
+    try:
+        points = max(0, int(raw_points))
+    except (TypeError, ValueError):
+        points = 0
+
+    resolutions = row.get("video_resolution")
+    if isinstance(resolutions, list):
+        res_list = [str(v).strip() for v in resolutions if str(v).strip()]
+        res_text = " / ".join(res_list)
+    else:
+        res_text = str(row.get("resolution") or resolutions or "").strip()
+        res_list = [res_text] if res_text else []
+
+    tags: List[str] = []
+    if isinstance(row.get("tags"), list):
+        tags.extend(str(t).strip() for t in row["tags"] if str(t).strip())
+    if row.get("is_official") and "官组" not in tags:
+        tags.append("官组")
+    if points == 0 and "免费" not in tags:
+        tags.append("免费")
+
+    title = str(row.get("remark") or row.get("title") or "未命名 115 资源").strip()
+    size = str(row.get("share_size") or row.get("size") or "").strip()
+    posted_at = str(row.get("submitted_at") or row.get("posted_at") or row.get("created_at") or "").strip()
+    source_list = (
+        [str(v).strip() for v in row["source"] if str(v).strip()]
+        if isinstance(row.get("source"), list)
+        else []
+    )
+    sub_lang = (
+        [str(v).strip() for v in row["subtitle_language"] if str(v).strip()]
+        if isinstance(row.get("subtitle_language"), list)
+        else []
+    )
+    sub_type = (
+        [str(v).strip() for v in row["subtitle_type"] if str(v).strip()]
+        if isinstance(row.get("subtitle_type"), list)
+        else []
+    )
+
+    return Re0ResourceItem(
+        slug=slug,
+        href=str(href or f"/resource/115/{slug}"),
+        title=title,
+        user=username,
+        posted_at=posted_at,
+        size=size,
+        resolution=res_text,
+        video_resolution=res_list,
+        source=source_list,
+        subtitle_language=sub_lang,
+        subtitle_type=sub_type,
+        tags=tags,
+        is_free=(points == 0),
+        unlock_points=points,
+    )
+
+
+def parse_resources_from_json(body: Any) -> List[Re0ResourceItem]:
+    """从 JSON 响应体中提取并去重 115 资源条目。"""
+    rows_raw: Any = None
+    if isinstance(body, list):
+        rows_raw = body
+    elif isinstance(body, dict):
+        if isinstance(body.get("data"), list):
+            rows_raw = body["data"]
+        elif isinstance(body.get("data"), dict):
+            nested = body["data"]
+            rows_raw = nested.get("115") or nested.get("items") or nested.get("resources")
+        elif isinstance(body.get("115"), list):
+            rows_raw = body["115"]
+    if not isinstance(rows_raw, list):
+        return []
+
+    by_slug: Dict[str, Re0ResourceItem] = {}
+    for row in rows_raw:
+        item = _normalize_resource_row(row)
+        if item:
+            by_slug[item.slug] = item
+    return list(by_slug.values())
+
+
+def parse_resources_from_rsc_chunks(chunks: List[str]) -> Optional[List[Re0ResourceItem]]:
+    """从 re0.me 页面 RSC 分片提取 `groupData['115']` 资源列表。
+
+    若页面不包含可识别的 `groupData` 分组，返回 `None`（区别于存在分组但 115 列表为空 `[]`）。
+    """
+    records = _parse_rsc_records(chunks)
+    if not records:
+        return None
+    unresolved = object()
+
+    groups: List[Dict[str, Any]] = []
+    for record in records.values():
+        stack: List[Any] = [record]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, list):
+                stack.extend(reversed(current))
+            elif isinstance(current, dict):
+                if "groupData" in current:
+                    group = _resolve_rsc_ref(current["groupData"], records, unresolved)
+                    if group is unresolved:
+                        return None
+                    if isinstance(group, dict):
+                        groups.append(group)
+                stack.extend(reversed(list(current.values())))
+
+    if not groups:
+        return None
+
+    collected: List[Dict[str, Any]] = []
+    for group in groups:
+        rows = _resolve_rsc_ref(group.get("115", []), records, unresolved)
+        if rows is unresolved or not isinstance(rows, list):
+            return None
+        for raw_row in rows:
+            row = _resolve_rsc_ref(raw_row, records, unresolved)
+            if row is unresolved:
+                return None
+            if not isinstance(row, dict):
+                continue
+            resolved_row = {
+                key: _resolve_rsc_ref(val, records, unresolved)
+                for key, val in row.items()
+            }
+            website = resolved_row.get("website")
+            if website is not None and website is not unresolved and str(website) != "115":
+                continue
+            if any(val is unresolved for val in resolved_row.values()):
+                return None
+            collected.append(resolved_row)
+
+    return parse_resources_from_json({"data": collected})
+
+
+def _normalize_media_item(obj: Dict[str, Any]) -> Optional[Re0MediaItem]:
+    """将搜索结果对象规范化为 `Re0MediaItem`。"""
+    raw_id = obj.get("tmdb_id") if obj.get("tmdb_id") is not None else obj.get("id")
+    if raw_id is None or not str(raw_id).isdigit():
+        return None
+    title = str(obj.get("title") or obj.get("name") or "").strip()
+    if not title:
+        return None
+    raw_type = str(obj.get("media_type") or obj.get("type") or "").strip().lower()
+    if raw_type in ("tv", "series", "电视剧", "剧集"):
+        mtype: str = "tv"
+    elif raw_type in ("movie", "film", "电影"):
+        mtype = "movie"
+    else:
+        mtype = "tv" if obj.get("first_air_date") or obj.get("name") and not obj.get("title") else "movie"
+
+    release_date = str(
+        obj.get("year")
+        or obj.get("release_date")
+        or obj.get("first_air_date")
+        or ""
+    ).strip()
+    year = release_date[:4] if len(release_date) >= 4 and release_date[:4].isdigit() else ""
+    poster = str(obj.get("poster_path") or obj.get("poster") or "").strip()
+    if poster.startswith("/"):
+        poster = f"https://image.tmdb.org/t/p/w342{poster}"
+    original_title = str(obj.get("original_title") or obj.get("original_name") or "").strip()
+    overview = str(obj.get("overview") or "").strip()
+
+    return Re0MediaItem(
+        tmdb_id=str(raw_id),
+        media_type=mtype,  # type: ignore[arg-type]
+        media_source="themoviedb",
+        title=title,
+        original_title=original_title,
+        year=year,
+        poster=poster,
+        overview=overview,
+        source_hint="re0",
+    )
+
+
+def parse_search_media_from_rsc_chunks(chunks: List[str]) -> List[Re0MediaItem]:
+    """从 re0.me 搜索页 RSC 分片中提取影视条目列表。"""
+    records = _parse_rsc_records(chunks)
+    if not records:
+        return []
+
+    unresolved = object()
+    found: Dict[Tuple[str, str], Re0MediaItem] = {}
+
+    for record in records.values():
+        stack: List[Any] = [record]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, list):
+                stack.extend(reversed(current))
+            elif isinstance(current, dict):
+                # 识别常见的搜索结果字段集合
+                has_media_keys = ("tmdb_id" in current or "id" in current) and (
+                    "title" in current or "name" in current
+                )
+                looks_like_tmdb = any(
+                    key in current
+                    for key in (
+                        "tmdb_id",
+                        "media_type",
+                        "poster_path",
+                        "release_date",
+                        "first_air_date",
+                        "vote_average",
+                    )
+                )
+                if has_media_keys and looks_like_tmdb:
+                    resolved = {
+                        k: _resolve_rsc_ref(v, records, unresolved)
+                        for k, v in current.items()
+                    }
+                    if not any(v is unresolved for v in resolved.values()):
+                        item = _normalize_media_item(resolved)
+                        if item:
+                            found[(item.media_type, item.tmdb_id)] = item
+                stack.extend(reversed(list(current.values())))
+
+    return list(found.values())
+
+
+def parse_direct_tmdb_query(query: str, search_type: str = "multi") -> List[Re0MediaItem]:
+    """若用户输入的是纯 TMDB ID（或 `movie:123` / `tv:123`），直接构造直查条目。"""
+    text = (query or "").strip()
+    match = _TMDB_QUERY_PREFIX_PATTERN.match(text)
+    if not match:
+        return []
+    prefix_type, tmdb_id = match.group(1), match.group(2)
+    stype = (search_type or "multi").strip().lower()
+    if prefix_type:
+        types = [prefix_type.lower()]
+    elif stype in ("movie", "movie_tmdb_id"):
+        types = ["movie"]
+    elif stype in ("tv", "tv_tmdb_id"):
+        types = ["tv"]
+    else:
+        types = ["movie", "tv"]
+
+    return [
+        Re0MediaItem(
+            tmdb_id=tmdb_id,
+            media_type=mtype,  # type: ignore[arg-type]
+            title=f"TMDB {mtype.upper()} #{tmdb_id}",
+            source_hint="tmdb_id",
+        )
+        for mtype in types
+    ]
+
+
+def detect_challenge_or_auth_error(
+    status_code: int,
+    headers: Dict[str, str],
+    body_text: str,
+    final_url: str = "",
+) -> None:
+    """检查响应是否命中 Cloudflare/人机校验或登录重定向。"""
+    lower_headers = {k.lower(): str(v).lower() for k, v in (headers or {}).items()}
+    lower_body = (body_text or "")[:12000].lower()
+    lower_url = (final_url or "").lower()
+
+    if (
+        lower_headers.get("cf-mitigated") == "challenge"
+        or (status_code in (403, 429, 503) and any(sig in lower_body for sig in _CF_SIGNALS))
+        or any(sig in lower_body for sig in _CF_SIGNALS[:4])
+    ):
+        raise Re0ChallengeError(
+            "re0.me 触发 Cloudflare/人机校验或频率限制，已自动熔断保护（请稍后在浏览器刷新会话后更新 Cookie）"
+        )
+
+    if status_code == 401:
+        raise Re0AuthError("re0.me 返回 401 未认证，请检查或更新 re0.me 网页 Cookie")
+
+    location = lower_headers.get("location", "")
+    if "/login" in location or urlsplit(lower_url).path.rstrip("/") == "/login":
+        raise Re0AuthError("re0.me 登录态已失效（已跳转登录页），请更新 re0.me 网页 Cookie")
+
+    # 200 页面且完全缺少 next_f 资源分组，但明确出现登录表单提示
+    if status_code == 200 and not extract_next_f_chunks_from_html(body_text):
+        if any(sig in lower_body for sig in _LOGIN_SIGNALS[1:]):
+            raise Re0AuthError("re0.me 页面提示需要登录，请检查 re0.me 网页 Cookie")
+
+
+class Re0WebClient:
+    """面向 re0.me 网页 Cookie 会话的只读查询与受控解锁客户端。"""
+
+    CIRCUIT_COOLDOWN_SECONDS = 900  # 触发风控后默认熔断 15 分钟
+
+    def __init__(
+        self,
+        config: Re0TransferConfig,
+        *,
+        http_client_factory: Optional[Callable[[], Any]] = None,
+        browser_context_launcher: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self._config = config
+        self._http_client_factory = http_client_factory
+        self._browser_context_launcher = browser_context_launcher
+        self._circuit_open_until: float = 0.0
+        self._circuit_reason: str = ""
+
+    def update_config(self, config: Re0TransferConfig) -> None:
+        """热更新配置；若更新了 Cookie 或域名则自动重置熔断状态。"""
+        if (
+            config.re0_cookie != self._config.re0_cookie
+            or config.normalized_base_url() != self._config.normalized_base_url()
+        ):
+            self.reset_circuit()
+        self._config = config
+
+    def reset_circuit(self) -> None:
+        """手动重置风控熔断器。"""
+        self._circuit_open_until = 0.0
+        self._circuit_reason = ""
+
+    @property
+    def circuit_open(self) -> bool:
+        """当前是否处于熔断保护期。"""
+        if self._circuit_open_until <= 0:
+            return False
+        if time.monotonic() >= self._circuit_open_until:
+            self.reset_circuit()
+            return False
+        return True
+
+    @property
+    def circuit_reason(self) -> str:
+        """返回熔断原因说明。"""
+        return self._circuit_reason if self.circuit_open else ""
+
+    def _trip_circuit(self, reason: str) -> None:
+        self._circuit_open_until = time.monotonic() + self.CIRCUIT_COOLDOWN_SECONDS
+        self._circuit_reason = reason
+
+    def _ensure_ready(self, require_cookie: bool = True) -> None:
+        if self.circuit_open:
+            raise Re0ChallengeError(self._circuit_reason or "re0.me 当前处于风控熔断保护期")
+        if require_cookie and not (self._config.re0_cookie or "").strip():
+            raise Re0AuthError("尚未配置 re0.me 网页 Cookie，请在插件设置中填写后重试")
+
+    def _build_headers(self, *, rsc: bool = False) -> Dict[str, str]:
+        headers: Dict[str, str] = {
+            "User-Agent": self._config.re0_user_agent,
+            "Accept": "text/x-component" if rsc else "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": f"{self._config.normalized_base_url()}/",
+        }
+        cookie = (self._config.re0_cookie or "").strip()
+        if cookie:
+            headers["Cookie"] = cookie
+        if rsc:
+            headers["RSC"] = "1"
+        return headers
+
+    def _create_http_client(self) -> Any:
+        if self._http_client_factory is not None:
+            return self._http_client_factory()
+        return _httpx.Client(
+            timeout=self._config.re0_request_timeout,
+            follow_redirects=True,
+        )
+
+    def _http_get(
+        self,
+        url: str,
+        *,
+        rsc: bool = False,
+        follow_redirects: bool = True,
+    ) -> Tuple[int, Dict[str, str], str, str]:
+        """执行单次受控 GET 请求，并返回 `(status_code, headers, text, final_url)`。"""
+        try:
+            with self._create_http_client() as client:
+                kwargs: Dict[str, Any] = {"headers": self._build_headers(rsc=rsc)}
+                if not follow_redirects:
+                    kwargs["follow_redirects"] = False
+                resp = client.get(url, **kwargs)
+                headers = {str(k): str(v) for k, v in resp.headers.items()}
+                final_url = str(getattr(resp, "url", url))
+                return int(resp.status_code), headers, resp.text or "", final_url
+        except Re0Error:
+            raise
+        except Exception as exc:
+            raise Re0Error(f"请求 re0.me 失败：{type(exc).__name__}") from exc
+
+    def search_media(
+        self,
+        query: str,
+        search_type: str = "multi",
+        page: int = 1,
+    ) -> List[Re0MediaItem]:
+        """在 re0.me 网页端按关键词或 TMDB ID 检索影视条目。"""
+        text = (query or "").strip()
+        if not text:
+            return []
+
+        direct_items = parse_direct_tmdb_query(text, search_type=search_type)
+        if direct_items:
+            return direct_items
+
+        self._ensure_ready(require_cookie=False)
+        stype = search_type if search_type in ("multi", "movie", "tv", "movie_tmdb_id", "tv_tmdb_id") else "multi"
+        params = urlencode({"query": text, "type": stype, "page": max(1, int(page))})
+        url = f"{self._config.normalized_base_url()}/search?{params}"
+
+        try:
+            status, headers, body, final_url = self._http_get(url, rsc=False)
+            detect_challenge_or_auth_error(status, headers, body, final_url)
+        except Re0ChallengeError as exc:
+            self._trip_circuit(str(exc))
+            raise
+
+        if status >= 400:
+            raise Re0Error(f"re0.me 搜索返回异常状态码 HTTP {status}")
+
+        chunks = extract_next_f_chunks_from_html(body)
+        items = parse_search_media_from_rsc_chunks(chunks)
+        if items:
+            return items
+
+        # 若首屏 HTML 未内联搜索结果，尝试一次 Next.js RSC 请求读取同路径 Flight 流
+        try:
+            rsc_status, rsc_headers, rsc_body, rsc_url = self._http_get(url, rsc=True)
+            detect_challenge_or_auth_error(rsc_status, rsc_headers, rsc_body, rsc_url)
+            if rsc_status == 200 and rsc_body:
+                items = parse_search_media_from_rsc_chunks([rsc_body])
+                if items:
+                    return items
+        except Re0ChallengeError as exc:
+            self._trip_circuit(str(exc))
+            raise
+        except Re0AuthError:
+            raise
+        except Re0Error:
+            pass
+
+        return []
+
+    def get_resources(
+        self,
+        media_type: str,
+        tmdb_id: str | int,
+    ) -> List[Re0ResourceItem]:
+        """拉取指定 TMDB 作品在 re0.me 上的全部 115 网盘资源列表（绝不自动解锁）。"""
+        mtype = str(media_type or "").strip().lower()
+        tid = str(tmdb_id or "").strip()
+        if mtype not in ("movie", "tv") or not tid.isdigit():
+            raise Re0Error("查询 re0.me 资源需要有效的 media_type (movie/tv) 和数字 TMDB ID")
+
+        self._ensure_ready(require_cookie=True)
+        url = f"{self._config.normalized_base_url()}/tmdb/{mtype}/{tid}"
+
+        try:
+            status, headers, body, final_url = self._http_get(url, rsc=False)
+            detect_challenge_or_auth_error(status, headers, body, final_url)
+        except Re0ChallengeError as exc:
+            self._trip_circuit(str(exc))
+            raise
+
+        if status == 404:
+            return []
+        if status >= 400:
+            raise Re0Error(f"re0.me 条目页返回异常状态码 HTTP {status}")
+
+        chunks = extract_next_f_chunks_from_html(body)
+        resources = parse_resources_from_rsc_chunks(chunks)
+        if resources is not None:
+            return resources
+
+        # 兼容部分场景需要 RSC: 1 才返回 Flight 资源分片
+        try:
+            rsc_status, rsc_headers, rsc_body, rsc_url = self._http_get(url, rsc=True)
+            detect_challenge_or_auth_error(rsc_status, rsc_headers, rsc_body, rsc_url)
+            if rsc_status == 200 and rsc_body:
+                rsc_resources = parse_resources_from_rsc_chunks([rsc_body])
+                if rsc_resources is not None:
+                    return rsc_resources
+        except Re0ChallengeError as exc:
+            self._trip_circuit(str(exc))
+            raise
+        except Re0AuthError:
+            raise
+        except Re0Error:
+            pass
+
+        # 检查页面本身是否是纯 JSON（兼容自定义代理/接口返回）
+        if "json" in headers.get("content-type", "").lower():
+            try:
+                return parse_resources_from_json(json.loads(body))
+            except ValueError:
+                pass
+
+        return []
+
+    def unlock_resource(self, slug: str) -> Re0UnlockOutcome:
+        """获取或解锁 re0.me 的 115 资源分享链接。
+
+        先走纯 HTTP 检查是否已解锁或直接跳转 115；若需交互式点击“确认解锁”且已启用
+        MoviePilot V3 `app.sdk.browser`，则使用宿主受控浏览器上下文完成确认。
+        """
+        clean_slug = (slug or "").strip()
+        if not _SLUG_PATTERN.fullmatch(clean_slug):
+            raise Re0Error("无效的 re0.me 资源 slug")
+
+        self._ensure_ready(require_cookie=True)
+        resource_url = f"{self._config.normalized_base_url()}/resource/115/{clean_slug}"
+
+        # 步骤 1：不自动跟随跨站跳转，直接捕获可能已存在的 302 -> 115 分享链接
+        try:
+            status, headers, body, final_url = self._http_get(
+                resource_url,
+                rsc=False,
+                follow_redirects=False,
+            )
+            location = headers.get("location") or headers.get("Location") or ""
+            if status in (301, 302, 303, 307, 308) and location:
+                direct = parse_single_share_link(location)
+                if direct:
+                    return Re0UnlockOutcome(
+                        share_url=direct.normalized_url,
+                        already_owned=True,
+                        receive_code=direct.receive_code,
+                    )
+                if "/login" in location.lower():
+                    raise Re0AuthError("re0.me 登录态已失效，无法解锁资源，请更新 Cookie")
+            detect_challenge_or_auth_error(status, headers, body, final_url)
+        except Re0ChallengeError as exc:
+            self._trip_circuit(str(exc))
+            raise
+
+        # 步骤 2：完整跟随同站页面，检查 HTML / RSC 中是否已直接露出 115 链接
+        try:
+            status2, headers2, body2, final_url2 = self._http_get(
+                resource_url,
+                rsc=False,
+                follow_redirects=True,
+            )
+            direct_final = parse_single_share_link(final_url2)
+            if direct_final:
+                return Re0UnlockOutcome(
+                    share_url=direct_final.normalized_url,
+                    already_owned=True,
+                    receive_code=direct_final.receive_code,
+                )
+            detect_challenge_or_auth_error(status2, headers2, body2, final_url2)
+        except Re0ChallengeError as exc:
+            self._trip_circuit(str(exc))
+            raise
+
+        links, _ = extract_115_share_links(body2)
+        if links:
+            first = links[0]
+            return Re0UnlockOutcome(
+                share_url=first.normalized_url,
+                already_owned=True,
+                receive_code=first.receive_code,
+            )
+
+        # 步骤 3：需点击确认解锁按钮时，按配置走 MP V3 官方 app.sdk.browser
+        if not self._config.re0_enable_browser_unlock:
+            raise Re0UnlockUnavailableError(
+                "该资源尚未解锁，纯 HTTP 模式无法提交页面交互解锁；请在设置中开启「启用 MP 浏览器上下文解锁」，或在浏览器解锁后粘贴 115 链接转存"
+            )
+
+        return self._unlock_via_sdk_browser(resource_url)
+
+    def _parse_cookie_items_for_browser(self) -> List[Dict[str, Any]]:
+        """将 Cookie 字符串拆分为 Playwright 兼容的 cookie 字典列表。"""
+        host = urlsplit(self._config.normalized_base_url()).hostname or "re0.me"
+        items: List[Dict[str, Any]] = []
+        for pair in (self._config.re0_cookie or "").split(";"):
+            part = pair.strip()
+            if "=" not in part:
+                continue
+            name, value = part.split("=", 1)
+            name = name.strip()
+            value = value.strip()
+            if not name:
+                continue
+            items.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "domain": host,
+                    "path": "/",
+                    "secure": True,
+                }
+            )
+        return items
+
+    def _unlock_via_sdk_browser(self, resource_url: str) -> Re0UnlockOutcome:
+        """通过 MoviePilot V3 官方 `app.sdk.browser.launch_browser_context` 点击确认解锁。
+
+        严格不执行任何验证码或 Cloudflare 绕过；一旦检测到人机校验或登录跳转立即中止。
+        """
+        launcher = self._browser_context_launcher
+        if launcher is None:
+            try:
+                from app.sdk.browser import launch_browser_context
+
+                launcher = launch_browser_context
+            except ImportError as exc:
+                raise Re0UnlockUnavailableError(
+                    "当前运行环境缺少 MoviePilot V3 app.sdk.browser，无法执行页面交互解锁"
+                ) from exc
+
+        cookies = self._parse_cookie_items_for_browser()
+        try:
+            with launcher(cookies=cookies, browser_type="chromium") as ctx:
+                page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
+                page.goto(resource_url, wait_until="domcontentloaded", timeout=25000)
+
+                content_lower = (page.content() or "")[:12000].lower()
+                current_url = str(getattr(page, "url", resource_url))
+                if any(sig in content_lower for sig in _CF_SIGNALS[:4]):
+                    err = Re0ChallengeError(
+                        "re0.me 在解锁页触发 Cloudflare/人机校验，已中止操作（不尝试绕过）"
+                    )
+                    self._trip_circuit(str(err))
+                    raise err
+                if urlsplit(current_url).path.rstrip("/") == "/login":
+                    raise Re0AuthError("re0.me 登录态已失效，请更新 Cookie")
+
+                # 先检查是否已直接显示或跳转为 115 分享链接
+                direct = parse_single_share_link(current_url)
+                if direct:
+                    return Re0UnlockOutcome(
+                        share_url=direct.normalized_url,
+                        already_owned=True,
+                        receive_code=direct.receive_code,
+                    )
+                existing_links, _ = extract_115_share_links(page.content() or "")
+                if existing_links:
+                    return Re0UnlockOutcome(
+                        share_url=existing_links[0].normalized_url,
+                        already_owned=True,
+                        receive_code=existing_links[0].receive_code,
+                    )
+
+                # 查找并点击站点“确认解锁”按钮
+                confirm_btn = page.get_by_role(
+                    "button",
+                    name=re.compile(r"^(确认解锁|确定解锁|立即解锁|Confirm unlock)$"),
+                ).first
+                if not confirm_btn.is_visible():
+                    raise Re0UnlockUnavailableError(
+                        "页面未出现「确认解锁」按钮且未发现 115 分享链接，可能权限不足或页面结构已变更"
+                    )
+
+                confirm_btn.click(timeout=10000)
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    now_url = str(getattr(page, "url", ""))
+                    parsed_now = parse_single_share_link(now_url)
+                    if parsed_now:
+                        return Re0UnlockOutcome(
+                            share_url=parsed_now.normalized_url,
+                            already_owned=False,
+                            receive_code=parsed_now.receive_code,
+                        )
+                    if urlsplit(now_url).path.rstrip("/") == "/login":
+                        raise Re0AuthError("re0.me 解锁时会话失效，请重新获取 Cookie")
+
+                    html_now = page.content() or ""
+                    if any(sig in html_now[:12000].lower() for sig in _CF_SIGNALS[:4]):
+                        err = Re0ChallengeError("re0.me 解锁后触发人机校验，已中止")
+                        self._trip_circuit(str(err))
+                        raise err
+
+                    found_links, _ = extract_115_share_links(html_now)
+                    if found_links:
+                        return Re0UnlockOutcome(
+                            share_url=found_links[0].normalized_url,
+                            already_owned=False,
+                            receive_code=found_links[0].receive_code,
+                        )
+                    page.wait_for_timeout(300)
+
+                raise Re0Error("点击确认解锁后超时未能提取到 115 分享链接")
+        except Re0Error:
+            raise
+        except Exception as exc:
+            raise Re0Error(f"浏览器上下文解锁失败：{type(exc).__name__}") from exc
+
+    def probe_session(self) -> Dict[str, Any]:
+        """只读探测 re0.me 连通性与 Cookie 配置状态（不触发任何解锁）。"""
+        if not (self._config.re0_cookie or "").strip():
+            return {
+                "ok": False,
+                "configured": False,
+                "circuit_open": self.circuit_open,
+                "message": "尚未配置 re0.me Cookie（已预留配置位，验收时填入即可）",
+            }
+        if self.circuit_open:
+            return {
+                "ok": False,
+                "configured": True,
+                "circuit_open": True,
+                "message": self.circuit_reason,
+            }
+        try:
+            url = f"{self._config.normalized_base_url()}/search?query=test&type=multi"
+            status, headers, body, final_url = self._http_get(url, rsc=False)
+            detect_challenge_or_auth_error(status, headers, body, final_url)
+            return {
+                "ok": status == 200,
+                "configured": True,
+                "circuit_open": False,
+                "status_code": status,
+                "message": "re0.me 会话连通正常" if status == 200 else f"返回状态码 {status}",
+            }
+        except Re0ChallengeError as exc:
+            self._trip_circuit(str(exc))
+            return {
+                "ok": False,
+                "configured": True,
+                "circuit_open": True,
+                "message": str(exc),
+            }
+        except Re0Error as exc:
+            return {
+                "ok": False,
+                "configured": True,
+                "circuit_open": False,
+                "message": str(exc),
+            }

@@ -1,0 +1,695 @@
+"""115 网盘凭据复用与分享转存引擎。
+
+凭据解析优先级（与用户确认的设计严格一致）：
+1. 优先借用 MoviePilot 中运行中的 `P115Disk`（115网盘储存）运行时 `_client`；
+2. 若 `P115Disk` 未初始化或已停用，降级读取 `P115Disk` 配置中的 `cookie`；
+3. 其次兼容读取 `P115StrmHelper`（115网盘STRM助手）配置中的 `cookies`；
+4. 最后回退到本插件自身预留的 `u115_cookie` 手动兜底项。
+
+所有 115 API 调用通过实例级串行节流锁排队，避免与 P115Disk / P115StrmHelper 并发触发风控。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+
+from .config import Re0TransferConfig
+from .schemas import (
+    CredentialStatus,
+    ShareFileNode,
+    SharePreviewResponse,
+    SingleShareTransferResult,
+)
+from .share_links import parse_single_share_link
+
+
+P115SourceKind = Literal[
+    "p115disk_runtime",
+    "p115disk_config",
+    "p115strmhelper_config",
+    "manual_cookie",
+    "none",
+]
+
+SOURCE_LABELS: Dict[P115SourceKind, str] = {
+    "p115disk_runtime": "复用 P115Disk 运行时客户端",
+    "p115disk_config": "复用 P115Disk 配置 Cookie",
+    "p115strmhelper_config": "复用 P115StrmHelper 配置 Cookie",
+    "manual_cookie": "使用本插件手动 115 Cookie",
+    "none": "未检测到可用 115 凭据",
+}
+
+_SHARE_RECEIVE_BATCH_SIZE = 500
+
+
+class P115ServiceError(Exception):
+    """115 服务基础异常。"""
+
+    def __init__(self, message: str, error_code: str = "unknown_error") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+@dataclass
+class ResolvedP115Handle:
+    """解析得到的 115 客户端句柄及来源元数据。"""
+
+    client: Any
+    source: P115SourceKind
+    disk_name: str = "115网盘Plus"
+    p115disk_plugin: Any = None
+    borrowed: bool = False
+
+
+def classify_115_error(resp: Any) -> Tuple[str, str]:
+    """将 115 API 失败响应归一为可读错误码与安全文案（不含 Cookie）。"""
+    if not isinstance(resp, dict):
+        return "invalid_response", "115 接口返回了非预期响应"
+
+    errno = str(resp.get("errno") or resp.get("errNo") or resp.get("code") or "").strip()
+    raw_msg = str(resp.get("error") or resp.get("message") or resp.get("errMsg") or "").strip()
+    lowered = raw_msg.lower()
+
+    if errno in ("99", "990001", "990002") or any(
+        token in lowered for token in ("重新登录", "登录失效", "未登录", "cookie", "login")
+    ):
+        return "cookie_expired", raw_msg or "115 登录态已失效，请检查 P115Disk/Cookie 配置"
+    if any(token in lowered for token in ("访问码", "提取码", "密码错误", "receive_code")):
+        return "invalid_receive_code", raw_msg or "115 分享提取码错误或缺失"
+    if any(
+        token in lowered
+        for token in ("取消分享", "不存在", "已过期", "失效", "违规", "share not found")
+    ):
+        return "share_expired", raw_msg or "该 115 分享链接已失效或被取消"
+    if any(token in lowered for token in ("已接收", "已存在", "重复", "同名")):
+        return "already_received", raw_msg or "目标目录已存在相同分享内容"
+    if any(token in lowered for token in ("频繁", "风控", "验证码", "限制", "too many")):
+        return "rate_limited", raw_msg or "115 操作过于频繁或触发风控，请增大调用间隔后重试"
+    return (f"errno_{errno}" if errno else "transfer_failed"), (raw_msg or "115 接口返回失败")
+
+
+def _extract_file_node(item: Dict[str, Any]) -> Optional[ShareFileNode]:
+    """从 115 `share_snap` 单项字典构造 `ShareFileNode`。"""
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("n") or item.get("name") or "").strip()
+    fid = item.get("fid")
+    cid = item.get("cid")
+    # 115 share_snap 中：文件通常有 fid 且无目录标记，目录通常无 fid（仅 cid）或 is_dir=True
+    is_dir = bool(item.get("is_dir")) or (not fid and cid is not None)
+    file_id = str(cid if is_dir else (fid or item.get("id") or "")).strip()
+    if not file_id or not name:
+        return None
+    try:
+        size = int(item.get("s") or item.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return ShareFileNode(
+        file_id=file_id,
+        name=name,
+        is_dir=is_dir,
+        size=max(0, size),
+        cid=str(cid or ""),
+        sha1=str(item.get("sha") or item.get("sha1") or ""),
+    )
+
+
+class P115TransferService:
+    """负责 115 凭据自动复用、节流控制、分享目录树预览、转存与可选 MP 整理触发。"""
+
+    def __init__(
+        self,
+        config: Re0TransferConfig,
+        *,
+        plugin_config_getter: Optional[Callable[[str], Any]] = None,
+        running_plugins_getter: Optional[Callable[[], Dict[str, Any]]] = None,
+        client_factory: Optional[Callable[[str], Any]] = None,
+        organize_trigger: Optional[Callable[[str, str], bool]] = None,
+    ) -> None:
+        self._config = config
+        self._plugin_config_getter = plugin_config_getter
+        self._running_plugins_getter = running_plugins_getter
+        self._client_factory = client_factory
+        self._organize_trigger = organize_trigger
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._last_call_ts: float = 0.0
+
+        self._owned_client: Any = None
+        self._owned_cookie_hash: str = ""
+        self._owned_source: P115SourceKind = "none"
+
+    def update_config(self, config: Re0TransferConfig) -> None:
+        """热更新配置。"""
+        with self._lock:
+            self._config = config
+            self._stop_event.clear()
+
+    def close(self) -> None:
+        """停止在途等待并释放自建客户端缓存（绝不关闭借用的 P115Disk 客户端）。"""
+        self._stop_event.set()
+        with self._lock:
+            if self._owned_client is not None:
+                close_fn = getattr(self._owned_client, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            self._owned_client = None
+            self._owned_cookie_hash = ""
+            self._owned_source = "none"
+
+    def _get_running_plugins(self) -> Dict[str, Any]:
+        if self._running_plugins_getter is not None:
+            return self._running_plugins_getter() or {}
+        try:
+            from app.sdk.plugin import PluginManager
+
+            running = PluginManager().running_plugins
+            return running if isinstance(running, dict) else {}
+        except Exception:
+            return {}
+
+    def _get_plugin_config(self, plugin_id: str) -> Dict[str, Any]:
+        if not plugin_id:
+            return {}
+        if self._plugin_config_getter is not None:
+            data = self._plugin_config_getter(plugin_id)
+            return data if isinstance(data, dict) else {}
+        return {}
+
+    def _find_p115disk_runtime(self) -> Tuple[Optional[Any], str]:
+        """在运行中的插件中查找 P115Disk 实例（兼容虚拟分身）。"""
+        running = self._get_running_plugins()
+        target_id = (self._config.p115disk_plugin_id or "P115Disk").strip()
+        candidates: List[Any] = []
+        if target_id in running:
+            candidates.append(running[target_id])
+        for pid, plugin in running.items():
+            if pid == target_id:
+                continue
+            source_id = getattr(plugin, "plugin_source_id", None)
+            if source_id == target_id or pid.lower() == target_id.lower():
+                candidates.append(plugin)
+
+        for plugin in candidates:
+            try:
+                is_ready = bool(plugin.get_state()) if hasattr(plugin, "get_state") else True
+            except Exception:
+                is_ready = False
+            client = getattr(plugin, "_client", None)
+            if is_ready and client is not None:
+                disk_name = str(getattr(plugin, "_disk_name", None) or "115网盘Plus")
+                return plugin, disk_name
+        return None, "115网盘Plus"
+
+    def _build_client_from_cookie(self, cookie: str) -> Any:
+        if self._client_factory is not None:
+            return self._client_factory(cookie)
+        try:
+            from p115client import P115Client
+        except ImportError as exc:
+            raise P115ServiceError(
+                "当前环境未安装 p115client，请确认已在 MoviePilot V3 宿主中安装本插件依赖或 P115Disk",
+                error_code="missing_p115client",
+            ) from exc
+        return P115Client(cookie)
+
+    def _get_or_create_owned_client(self, cookie: str, source: P115SourceKind) -> ResolvedP115Handle:
+        clean_cookie = cookie.strip()
+        cookie_hash = hashlib.sha256(clean_cookie.encode("utf-8")).hexdigest()
+        if (
+            self._owned_client is not None
+            and self._owned_cookie_hash == cookie_hash
+            and self._owned_source == source
+        ):
+            return ResolvedP115Handle(
+                client=self._owned_client,
+                source=source,
+                borrowed=False,
+            )
+
+        client = self._build_client_from_cookie(clean_cookie)
+        self._owned_client = client
+        self._owned_cookie_hash = cookie_hash
+        self._owned_source = source
+        return ResolvedP115Handle(client=client, source=source, borrowed=False)
+
+    def resolve_handle(self) -> ResolvedP115Handle:
+        """按优先级解析当前可用的 115 客户端。"""
+        # 1. 优先复用 P115Disk 运行时客户端
+        if self._config.reuse_p115disk:
+            p115disk_plugin, disk_name = self._find_p115disk_runtime()
+            if p115disk_plugin is not None:
+                return ResolvedP115Handle(
+                    client=getattr(p115disk_plugin, "_client"),
+                    source="p115disk_runtime",
+                    disk_name=disk_name,
+                    p115disk_plugin=p115disk_plugin,
+                    borrowed=True,
+                )
+
+            # 2. 降级读取 P115Disk 持久化配置中的 cookie（单数键）
+            p115disk_cfg = self._get_plugin_config(self._config.p115disk_plugin_id or "P115Disk")
+            p115disk_cookie = str(p115disk_cfg.get("cookie") or "").strip()
+            if p115disk_cookie:
+                return self._get_or_create_owned_client(p115disk_cookie, "p115disk_config")
+
+        # 3. 兼容读取 P115StrmHelper 配置中的 cookies（复数键）
+        if self._config.reuse_p115strmhelper:
+            strm_cfg = self._get_plugin_config(
+                self._config.p115strmhelper_plugin_id or "P115StrmHelper"
+            )
+            strm_cookie = str(strm_cfg.get("cookies") or strm_cfg.get("cookie") or "").strip()
+            if strm_cookie:
+                return self._get_or_create_owned_client(strm_cookie, "p115strmhelper_config")
+
+        # 4. 本插件手动 Cookie 兜底
+        manual_cookie = (self._config.u115_cookie or "").strip()
+        if manual_cookie:
+            return self._get_or_create_owned_client(manual_cookie, "manual_cookie")
+
+        raise P115ServiceError(
+            "未检测到可用 115 凭据：请启用并配置 P115Disk / P115StrmHelper，或在插件设置中填写 115 Cookie",
+            error_code="missing_credentials",
+        )
+
+    def inspect_credential_status(
+        self,
+        *,
+        re0_cookie_configured: bool,
+        re0_base_url: str,
+        re0_circuit_open: bool,
+        re0_circuit_reason: str,
+    ) -> CredentialStatus:
+        """检测 115 凭据可用性与复用来源（不触发任何远端网络请求，不暴露 Cookie 明文）。"""
+        source: P115SourceKind = "none"
+        disk_name = "115网盘Plus"
+        ready = False
+
+        if self._config.reuse_p115disk:
+            p115disk_plugin, detected_disk = self._find_p115disk_runtime()
+            if p115disk_plugin is not None:
+                source = "p115disk_runtime"
+                disk_name = detected_disk
+                ready = True
+            else:
+                p115disk_cfg = self._get_plugin_config(self._config.p115disk_plugin_id or "P115Disk")
+                if str(p115disk_cfg.get("cookie") or "").strip():
+                    source = "p115disk_config"
+                    ready = True
+
+        if not ready and self._config.reuse_p115strmhelper:
+            strm_cfg = self._get_plugin_config(
+                self._config.p115strmhelper_plugin_id or "P115StrmHelper"
+            )
+            if str(strm_cfg.get("cookies") or strm_cfg.get("cookie") or "").strip():
+                source = "p115strmhelper_config"
+                ready = True
+
+        if not ready and (self._config.u115_cookie or "").strip():
+            source = "manual_cookie"
+            ready = True
+
+        return CredentialStatus(
+            p115_ready=ready,
+            p115_source=source,
+            p115_source_label=SOURCE_LABELS[source],
+            p115_disk_name=disk_name,
+            re0_cookie_configured=re0_cookie_configured,
+            re0_base_url=re0_base_url,
+            re0_circuit_open=re0_circuit_open,
+            re0_circuit_reason=re0_circuit_reason,
+        )
+
+    def _throttled(self, fn: Callable[[], Any]) -> Any:
+        """在实例级锁内执行 115 API 调用，确保请求间隔不低于配置阈值。"""
+        with self._lock:
+            if self._stop_event.is_set():
+                raise P115ServiceError("插件正在停止，已中止 115 操作", error_code="stopping")
+            interval = float(self._config.p115_request_interval or 0.0)
+            elapsed = time.monotonic() - self._last_call_ts
+            if self._last_call_ts > 0 and interval > elapsed:
+                wait_seconds = interval - elapsed
+                if self._stop_event.wait(timeout=wait_seconds):
+                    raise P115ServiceError("插件正在停止，已取消等待", error_code="stopping")
+            try:
+                return fn()
+            finally:
+                self._last_call_ts = time.monotonic()
+
+    def ensure_target_folder(self, handle: ResolvedP115Handle, target_dir: str) -> int:
+        """将 115 POSIX 路径解析为目标文件夹 `cid`，不存在时递归创建。"""
+        normalized = self._config.normalized_dir(target_dir)
+        if normalized == "/":
+            return 0
+
+        # 优先复用 P115Disk 自身的 get_folder，复用并刷新其内部目录缓存
+        if handle.p115disk_plugin is not None and hasattr(handle.p115disk_plugin, "get_folder"):
+            try:
+                folder_item = handle.p115disk_plugin.get_folder(
+                    handle.disk_name, Path(normalized)
+                )
+                if folder_item and getattr(folder_item, "fileid", None) is not None:
+                    return int(folder_item.fileid)
+            except Exception:
+                # 降级到直接通过 client 解析，不因 P115Disk 缓存异常中断转存
+                pass
+
+        client = handle.client
+        # 先尝试直接按完整路径查 ID
+        if hasattr(client, "fs_dir_getid"):
+            try:
+                resp = self._throttled(lambda: client.fs_dir_getid(normalized))
+                if isinstance(resp, dict) and resp.get("state") and int(resp.get("id") or 0) > 0:
+                    return int(resp["id"])
+            except Exception:
+                pass
+
+        # 逐级定位或创建目录
+        parts = [p for p in normalized.strip("/").split("/") if p]
+        current_cid = 0
+        current_path = ""
+        for part in parts:
+            current_path = f"{current_path}/{part}"
+            found_cid: Optional[int] = None
+            if hasattr(client, "fs_dir_getid"):
+                try:
+                    resp = self._throttled(lambda p=current_path: client.fs_dir_getid(p))
+                    if isinstance(resp, dict) and resp.get("state") and int(resp.get("id") or 0) > 0:
+                        found_cid = int(resp["id"])
+                except Exception:
+                    pass
+            if found_cid is not None:
+                current_cid = found_cid
+                continue
+
+            if not hasattr(client, "fs_mkdir"):
+                raise P115ServiceError(
+                    f"无法自动创建 115 目录 {current_path}：客户端缺少 fs_mkdir 方法",
+                    error_code="mkdir_unsupported",
+                )
+            mk_resp = self._throttled(
+                lambda pid=current_cid, cname=part: client.fs_mkdir({"pid": pid, "cname": cname})
+            )
+            if not isinstance(mk_resp, dict) or not mk_resp.get("state"):
+                code, msg = classify_115_error(mk_resp)
+                raise P115ServiceError(f"创建 115 目录 {current_path} 失败：{msg}", error_code=code)
+            new_cid = mk_resp.get("cid") or mk_resp.get("file_id") or mk_resp.get("id")
+            if new_cid is None:
+                raise P115ServiceError(
+                    f"创建 115 目录 {current_path} 成功但未返回目录 ID",
+                    error_code="mkdir_no_cid",
+                )
+            current_cid = int(new_cid)
+
+        return current_cid
+
+    def preview_share(
+        self,
+        url: str,
+        *,
+        receive_code: str = "",
+        cid: int = 0,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> SharePreviewResponse:
+        """通过 `share_snap` 预览 115 分享链接的目录树与元信息（不执行转存）。"""
+        parsed = parse_single_share_link(url, receive_code=receive_code)
+        if not parsed:
+            raise P115ServiceError("无效的 115 分享链接", error_code="invalid_share_url")
+
+        handle = self.resolve_handle()
+        payload = {
+            "share_code": parsed.share_code,
+            "receive_code": parsed.receive_code,
+            "cid": int(cid),
+            "limit": int(limit),
+            "offset": int(offset),
+        }
+        resp = self._throttled(lambda: handle.client.share_snap(payload))
+        if not isinstance(resp, dict) or not resp.get("state"):
+            code, msg = classify_115_error(resp)
+            raise P115ServiceError(msg, error_code=code)
+
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        shareinfo = data.get("shareinfo") if isinstance(data.get("shareinfo"), dict) else {}
+        raw_list = data.get("list") if isinstance(data.get("list"), list) else []
+
+        nodes: List[ShareFileNode] = []
+        for entry in raw_list:
+            node = _extract_file_node(entry)
+            if node:
+                nodes.append(node)
+
+        try:
+            total_count = int(data.get("count") or shareinfo.get("file_count") or len(nodes))
+        except (TypeError, ValueError):
+            total_count = len(nodes)
+        try:
+            total_size = int(shareinfo.get("file_size") or 0)
+        except (TypeError, ValueError):
+            total_size = 0
+
+        return SharePreviewResponse(
+            share_code=parsed.share_code,
+            receive_code=parsed.receive_code,
+            share_title=str(shareinfo.get("share_title") or ""),
+            total_size=max(0, total_size),
+            total_count=max(0, total_count),
+            current_cid=int(cid),
+            has_more=(offset + len(nodes) < total_count),
+            items=nodes,
+        )
+
+    def _collect_root_file_ids(
+        self,
+        handle: ResolvedP115Handle,
+        share_code: str,
+        receive_code: str,
+    ) -> List[str]:
+        """分页拉取分享根目录的全部顶层 `file_id`，供整包转存使用。"""
+        collected: List[str] = []
+        seen: set[str] = set()
+        offset = 0
+        page_size = 200
+
+        while True:
+            payload = {
+                "share_code": share_code,
+                "receive_code": receive_code,
+                "cid": 0,
+                "limit": page_size,
+                "offset": offset,
+            }
+            resp = self._throttled(lambda p=payload: handle.client.share_snap(p))
+            if not isinstance(resp, dict) or not resp.get("state"):
+                code, msg = classify_115_error(resp)
+                raise P115ServiceError(msg, error_code=code)
+
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+            raw_list = data.get("list") if isinstance(data.get("list"), list) else []
+            for entry in raw_list:
+                node = _extract_file_node(entry)
+                if node and node.file_id not in seen:
+                    seen.add(node.file_id)
+                    collected.append(node.file_id)
+
+            try:
+                total = int(data.get("count") or len(collected))
+            except (TypeError, ValueError):
+                total = len(collected)
+
+            offset += len(raw_list)
+            if not raw_list or offset >= total:
+                break
+
+        return collected
+
+    def _maybe_trigger_organize(
+        self,
+        handle: ResolvedP115Handle,
+        target_dir: str,
+        should_organize: bool,
+    ) -> bool:
+        """按开关可选触发 MoviePilot 媒体整理（默认关闭，交由 MP/P115StrmHelper 监控接管）。"""
+        if not should_organize:
+            return False
+        if self._organize_trigger is not None:
+            try:
+                return bool(self._organize_trigger(handle.disk_name, target_dir))
+            except Exception:
+                return False
+        try:
+            from app.chain.storage import StorageChain
+            from app.chain.transfer import TransferChain
+
+            fileitem = StorageChain().get_file_item(
+                storage=handle.disk_name,
+                path=Path(target_dir),
+            )
+            if not fileitem:
+                return False
+            TransferChain().do_transfer(fileitem=fileitem)
+            return True
+        except Exception:
+            return False
+
+    def transfer_share(
+        self,
+        url: str,
+        *,
+        receive_code: str = "",
+        file_ids: Optional[List[str]] = None,
+        target_dir: Optional[str] = None,
+        category: Optional[str] = None,
+        auto_organize: Optional[bool] = None,
+    ) -> SingleShareTransferResult:
+        """执行单条 115 分享链接的整包或勾选子文件转存。"""
+        parsed = parse_single_share_link(url, receive_code=receive_code)
+        if not parsed:
+            return SingleShareTransferResult(
+                success=False,
+                error_code="invalid_share_url",
+                message="无效的 115 分享链接",
+            )
+
+        resolved_dir = self._config.resolve_target_dir(
+            category=category,
+            override_dir=target_dir,
+        )
+        should_organize = (
+            self._config.auto_organize if auto_organize is None else bool(auto_organize)
+        )
+
+        try:
+            handle = self.resolve_handle()
+            target_cid = self.ensure_target_folder(handle, resolved_dir)
+
+            selected = [str(fid).strip() for fid in (file_ids or []) if str(fid).strip()]
+            # 保序去重
+            dedup_ids: List[str] = []
+            seen_ids: set[str] = set()
+            for fid in selected:
+                if fid not in seen_ids:
+                    seen_ids.add(fid)
+                    dedup_ids.append(fid)
+
+            if not dedup_ids:
+                dedup_ids = self._collect_root_file_ids(
+                    handle,
+                    parsed.share_code,
+                    parsed.receive_code,
+                )
+
+            if not dedup_ids:
+                return SingleShareTransferResult(
+                    success=False,
+                    share_code=parsed.share_code,
+                    normalized_url=parsed.normalized_url,
+                    target_dir=resolved_dir,
+                    target_cid=target_cid,
+                    error_code="empty_share",
+                    message="该 115 分享链接中没有可转存的文件",
+                )
+
+            # 分批调用 share_receive 避免超长参数触发接口限制
+            for start in range(0, len(dedup_ids), _SHARE_RECEIVE_BATCH_SIZE):
+                batch = dedup_ids[start : start + _SHARE_RECEIVE_BATCH_SIZE]
+                payload = {
+                    "share_code": parsed.share_code,
+                    "receive_code": parsed.receive_code,
+                    "file_id": ",".join(batch),
+                    "cid": int(target_cid),
+                    "is_check": 0,
+                }
+                resp = self._throttled(lambda p=payload: handle.client.share_receive(p))
+                if not isinstance(resp, dict) or not resp.get("state"):
+                    code, msg = classify_115_error(resp)
+                    return SingleShareTransferResult(
+                        success=False,
+                        share_code=parsed.share_code,
+                        normalized_url=parsed.normalized_url,
+                        target_dir=resolved_dir,
+                        target_cid=target_cid,
+                        selected_count=len(dedup_ids),
+                        error_code=code,
+                        message=msg,
+                    )
+
+            organized = self._maybe_trigger_organize(handle, resolved_dir, should_organize)
+            return SingleShareTransferResult(
+                success=True,
+                share_code=parsed.share_code,
+                normalized_url=parsed.normalized_url,
+                target_dir=resolved_dir,
+                target_cid=target_cid,
+                selected_count=len(dedup_ids),
+                message=f"已转存 {len(dedup_ids)} 个条目至 {resolved_dir}",
+                organized=organized,
+            )
+        except P115ServiceError as exc:
+            return SingleShareTransferResult(
+                success=False,
+                share_code=parsed.share_code,
+                normalized_url=parsed.normalized_url,
+                target_dir=resolved_dir,
+                error_code=exc.error_code,
+                message=str(exc),
+            )
+        except Exception as exc:
+            return SingleShareTransferResult(
+                success=False,
+                share_code=parsed.share_code,
+                normalized_url=parsed.normalized_url,
+                target_dir=resolved_dir,
+                error_code="unexpected_error",
+                message=f"转存过程异常：{type(exc).__name__}",
+            )
+
+    def probe_connection(self) -> Dict[str, Any]:
+        """探测 115 凭据与客户端是否可用（不暴露 Cookie 明文）。"""
+        try:
+            handle = self.resolve_handle()
+            # 轻量检查根目录或登录态
+            if hasattr(handle.client, "user_info"):
+                resp = self._throttled(lambda: handle.client.user_info())
+                if isinstance(resp, dict) and resp.get("state") is False:
+                    code, msg = classify_115_error(resp)
+                    return {
+                        "ok": False,
+                        "source": handle.source,
+                        "source_label": SOURCE_LABELS[handle.source],
+                        "error_code": code,
+                        "message": msg,
+                    }
+            return {
+                "ok": True,
+                "source": handle.source,
+                "source_label": SOURCE_LABELS[handle.source],
+                "disk_name": handle.disk_name,
+                "message": f"115 客户端就绪（{SOURCE_LABELS[handle.source]}）",
+            }
+        except P115ServiceError as exc:
+            return {
+                "ok": False,
+                "source": "none",
+                "source_label": SOURCE_LABELS["none"],
+                "error_code": exc.error_code,
+                "message": str(exc),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "source": "none",
+                "source_label": SOURCE_LABELS["none"],
+                "error_code": "probe_failed",
+                "message": f"115 探测异常：{type(exc).__name__}",
+            }

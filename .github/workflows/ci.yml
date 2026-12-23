@@ -1,0 +1,47 @@
+name: MoviePilot V3 Plugin CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pydantic httpx
+
+      - name: Compile Python plugin sources
+        run: python -m compileall -q plugins.v3/re0transfer115
+
+      - name: Check V3 plugin version contract
+        run: python .github/scripts/check_plugin_versions.py package.v3.json
+
+      - name: Run offline plugin unit tests
+        run: pytest tests/v3/re0transfer115
+
+      - name: Typecheck and build Vue 3 federation bundle
+        working-directory: frontend.v3/re0transfer115
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Check Vue federation CSS isolation gate
+        run: python .github/scripts/check_federation_css.py --root .
+
+      - name: Git whitespace & diff sanity
+        run: git diff --check
