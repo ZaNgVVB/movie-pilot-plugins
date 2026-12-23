@@ -80,7 +80,9 @@ class Re0ResourceItem(BaseModel):
     subtitle_type: List[str] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
     is_free: bool = True
+    is_unlocked: bool = False
     unlock_points: int = 0
+    validate_status: str = ""
     already_transferred: bool = False
 
 

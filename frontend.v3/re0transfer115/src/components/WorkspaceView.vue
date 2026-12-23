@@ -798,10 +798,18 @@ onMounted(async () => {
                       <div class="re0-chip-row">
                         <v-chip
                           size="x-small"
-                          :color="res.unlock_points === 0 ? 'success' : 'warning'"
+                          :color="res.is_unlocked || res.unlock_points === 0 ? 'success' : 'warning'"
                           variant="flat"
                         >
-                          {{ res.unlock_points === 0 ? '免费' : `需 ${res.unlock_points} 积分` }}
+                          {{ res.is_unlocked ? '已解锁' : res.unlock_points === 0 ? '免费' : `需 ${res.unlock_points} 积分` }}
+                        </v-chip>
+                        <v-chip
+                          v-if="res.validate_status === 'valid'"
+                          size="x-small"
+                          color="success"
+                          variant="tonal"
+                        >
+                          链接有效
                         </v-chip>
                         <v-chip v-if="res.resolution" size="x-small" color="info" variant="tonal">
                           {{ res.resolution }}

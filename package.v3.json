@@ -3,13 +3,14 @@
     "name": "Re0 115 转存助手",
     "description": "从 re0.me 搜索 115 资源并转存至 115 网盘，支持复用 P115Disk/P115StrmHelper 凭据、手动批量/选文件转存 115 链接及联动 MP 订阅自动搜转。",
     "labels": "云盘,搜索,订阅",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "release": true,
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "ZaNgVVB",
     "system_version": ">=3.0.0",
     "level": 1,
     "history": {
+      "v1.0.1": "修复 re0.me /tmdb/{type}/{id} 与 /resource/115/{slug} 的 Next.js NEXT_REDIRECT 流式软跳转未跟进导致返回无资源的问题；改用 JSONDecoder 精确解析 __next_f 分片避免内嵌 ]) 截断；自动读取 MoviePilot 全局代理并展示资源已解锁与链接有效状态。",
       "v1.0.0": "首次发布：支持 re0.me 网页 Cookie 搜索与积分守卫转存、优先复用 P115Disk / P115StrmHelper 115 凭据、多行 115 链接提取与文件树勾选转存、MP 订阅自动搜转及 Vue 3 模块联邦交互页（含侧栏入口）。"
     }
   }

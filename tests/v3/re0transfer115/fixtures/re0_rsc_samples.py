@@ -72,3 +72,19 @@ LOCKED_RESOURCE_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+
+def build_next_redirect_html(target_path: str) -> str:
+    """构造 Next.js App Router 流式软跳转页面（与 re0.me /tmdb/{type}/{id} 真实格式一致）。"""
+    # 故意内嵌 ]) 以验证 JSONDecoder 不会被提前截断
+    prefix_chunk = json.dumps([1, '0:{"note":"contains_bracket_paren([0])_safely"}'])
+    redirect_chunk = json.dumps(
+        [1, f'5:E{{"digest":"NEXT_REDIRECT;replace;{target_path};307;"}}']
+    )
+    return (
+        "<!doctype html><html><body>"
+        f"<script>self.__next_f.push({prefix_chunk})</script>"
+        f"<script>self.__next_f.push({redirect_chunk})</script>"
+        "</body></html>"
+    )
+

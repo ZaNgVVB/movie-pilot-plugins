@@ -53,12 +53,12 @@ class Re0UnlockOutcome:
     receive_code: str = ""
 
 
-_NEXT_F_PUSH_PATTERN = re.compile(
-    r"self\.__next_f\.push\(\s*(\[[\s\S]*?\])\s*\)",
-    re.MULTILINE,
+_NEXT_F_MARKER = "self.__next_f.push("
+_NEXT_REDIRECT_PATTERN = re.compile(
+    r"NEXT_REDIRECT;(?:replace|push);([^;\"'\\\s]+);(?:30[12378])?;?"
 )
 _SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
-_RESOURCE_HREF_PATTERN = re.compile(r"^/resource/115/([A-Za-z0-9_-]+)/?$")
+_RESOURCE_HREF_PATTERN = re.compile(r"^/resource/(?:115/)?([A-Za-z0-9_-]+)/?$")
 _TMDB_LINK_PATTERN = re.compile(r"/tmdb/(movie|tv)/(\d+)")
 _TMDB_QUERY_PREFIX_PATTERN = re.compile(
     r"^(?:(movie|tv)\s*[:：/]\s*)?(\d{2,10})$",
@@ -99,15 +99,31 @@ def extract_resource_slug(href: str) -> Optional[str]:
 
 
 def extract_next_f_chunks_from_html(html: str) -> List[str]:
-    """从 Next.js SSR HTML 中提取所有 `self.__next_f.push([1, "..."])` 文本分片。"""
+    """从 Next.js SSR HTML 中使用 JSONDecoder 精确提取所有 `self.__next_f.push([1, "..."])` 分片。
+
+    避免非贪婪正则在 JSON 字符串内遇到 `])` 时提前截断丢弃分片。
+    """
     if not html:
         return []
+    decoder = json.JSONDecoder()
     chunks: List[str] = []
-    for raw_array in _NEXT_F_PUSH_PATTERN.findall(html):
+    pos = 0
+    marker_len = len(_NEXT_F_MARKER)
+    total_len = len(html)
+
+    while True:
+        idx = html.find(_NEXT_F_MARKER, pos)
+        if idx == -1:
+            break
+        start = idx + marker_len
+        while start < total_len and html[start].isspace():
+            start += 1
         try:
-            payload = json.loads(raw_array)
-        except (ValueError, TypeError):
+            payload, end_idx = decoder.raw_decode(html, start)
+        except ValueError:
+            pos = start + 1
             continue
+        pos = end_idx
         if (
             isinstance(payload, list)
             and len(payload) >= 2
@@ -116,6 +132,19 @@ def extract_next_f_chunks_from_html(html: str) -> List[str]:
         ):
             chunks.append(payload[1])
     return chunks
+
+
+def extract_next_redirect_target(chunks: List[str], raw_body: str = "") -> Optional[str]:
+    """从 Next.js RSC 流或页面分片中提取 `NEXT_REDIRECT` 软跳转目标路径。"""
+    for source in ("\n".join(chunks), raw_body or ""):
+        if not source or "NEXT_REDIRECT;" not in source:
+            continue
+        match = _NEXT_REDIRECT_PATTERN.search(source)
+        if match:
+            target = match.group(1).strip()
+            if target:
+                return target
+    return None
 
 
 def _parse_rsc_records(chunks: List[str]) -> Dict[str, Any]:
@@ -188,15 +217,25 @@ def _normalize_resource_row(row: Any) -> Optional[Re0ResourceItem]:
         res_text = str(row.get("resolution") or resolutions or "").strip()
         res_list = [res_text] if res_text else []
 
+    is_unlocked = bool(row.get("is_unlocked"))
+    validate_status = str(row.get("validate_status") or "").strip()
+
     tags: List[str] = []
     if isinstance(row.get("tags"), list):
         tags.extend(str(t).strip() for t in row["tags"] if str(t).strip())
     if row.get("is_official") and "官组" not in tags:
         tags.append("官组")
-    if points == 0 and "免费" not in tags:
+    if is_unlocked and "已解锁" not in tags:
+        tags.append("已解锁")
+    elif points == 0 and "免费" not in tags:
         tags.append("免费")
 
-    title = str(row.get("remark") or row.get("title") or "未命名 115 资源").strip()
+    raw_remark = str(row.get("remark") or "").strip()
+    raw_title = str(row.get("title") or "").strip()
+    if raw_remark and raw_title and raw_title not in raw_remark:
+        title = f"{raw_title} · {raw_remark}"
+    else:
+        title = raw_remark or raw_title or "未命名 115 资源"
     size = str(row.get("share_size") or row.get("size") or "").strip()
     posted_at = str(row.get("submitted_at") or row.get("posted_at") or row.get("created_at") or "").strip()
     source_list = (
@@ -217,7 +256,7 @@ def _normalize_resource_row(row: Any) -> Optional[Re0ResourceItem]:
 
     return Re0ResourceItem(
         slug=slug,
-        href=str(href or f"/resource/115/{slug}"),
+        href=str(href or f"/resource/{slug}"),
         title=title,
         user=username,
         posted_at=posted_at,
@@ -228,8 +267,10 @@ def _normalize_resource_row(row: Any) -> Optional[Re0ResourceItem]:
         subtitle_language=sub_lang,
         subtitle_type=sub_type,
         tags=tags,
-        is_free=(points == 0),
-        unlock_points=points,
+        is_free=(points == 0 or is_unlocked),
+        is_unlocked=is_unlocked,
+        unlock_points=0 if is_unlocked else points,
+        validate_status=validate_status,
     )
 
 
@@ -530,13 +571,78 @@ class Re0WebClient:
             headers["RSC"] = "1"
         return headers
 
+    @staticmethod
+    def _resolve_mp_proxy() -> Optional[str]:
+        """读取 MoviePilot 全局代理配置（若已配置），避免国内网络环境直连超时。"""
+        try:
+            from app.sdk.config import settings
+
+            proxy = getattr(settings, "PROXY", None)
+            if isinstance(proxy, str) and proxy.strip():
+                return proxy.strip()
+            if isinstance(proxy, dict):
+                return str(proxy.get("https") or proxy.get("http") or "").strip() or None
+        except Exception:
+            return None
+        return None
+
     def _create_http_client(self) -> Any:
         if self._http_client_factory is not None:
             return self._http_client_factory()
-        return _httpx.Client(
-            timeout=self._config.re0_request_timeout,
-            follow_redirects=True,
-        )
+        kwargs: Dict[str, Any] = {
+            "timeout": self._config.re0_request_timeout,
+            "follow_redirects": True,
+        }
+        proxy = self._resolve_mp_proxy()
+        if proxy:
+            kwargs["proxy"] = proxy
+        try:
+            return _httpx.Client(**kwargs)
+        except TypeError:
+            kwargs.pop("proxy", None)
+            return _httpx.Client(**kwargs)
+
+    def _resolve_url(self, target: str) -> str:
+        """将相对路径规范化为完整 re0.me URL。"""
+        raw = (target or "").strip()
+        if raw.startswith(("http://", "https://")):
+            return raw
+        if not raw.startswith("/"):
+            raw = f"/{raw}"
+        return f"{self._config.normalized_base_url()}{raw}"
+
+    def _http_get_with_next_redirects(
+        self,
+        url: str,
+        *,
+        rsc: bool = False,
+        max_hops: int = 4,
+    ) -> Tuple[int, Dict[str, str], str, str, List[str]]:
+        """执行 GET 请求并自动跟进 Next.js App Router 流式 `NEXT_REDIRECT` 软跳转。"""
+        current_url = url
+        visited: Set[str] = set()
+
+        for _ in range(max(1, max_hops)):
+            visited.add(current_url)
+            status, headers, body, final_url = self._http_get(current_url, rsc=rsc)
+            detect_challenge_or_auth_error(status, headers, body, final_url)
+            chunks = [body] if rsc else extract_next_f_chunks_from_html(body)
+            redirect_target = extract_next_redirect_target(chunks, body)
+            if not redirect_target:
+                return status, headers, body, final_url, chunks
+
+            # 软跳转若直接指向 115 分享链接，交给调用方消费；若指向登录页则报错
+            if parse_single_share_link(redirect_target):
+                return status, headers, body, redirect_target, chunks
+            if "/login" in redirect_target.lower():
+                raise Re0AuthError("re0.me 登录态已失效（页面软跳转登录页），请更新 re0.me 网页 Cookie")
+
+            next_url = self._resolve_url(redirect_target)
+            if next_url in visited:
+                return status, headers, body, final_url, chunks
+            current_url = next_url
+
+        return status, headers, body, final_url, chunks
 
     def _http_get(
         self,
@@ -628,8 +734,9 @@ class Re0WebClient:
         url = f"{self._config.normalized_base_url()}/tmdb/{mtype}/{tid}"
 
         try:
-            status, headers, body, final_url = self._http_get(url, rsc=False)
-            detect_challenge_or_auth_error(status, headers, body, final_url)
+            status, headers, body, final_url, chunks = self._http_get_with_next_redirects(
+                url, rsc=False
+            )
         except Re0ChallengeError as exc:
             self._trip_circuit(str(exc))
             raise
@@ -639,17 +746,17 @@ class Re0WebClient:
         if status >= 400:
             raise Re0Error(f"re0.me 条目页返回异常状态码 HTTP {status}")
 
-        chunks = extract_next_f_chunks_from_html(body)
         resources = parse_resources_from_rsc_chunks(chunks)
         if resources is not None:
             return resources
 
-        # 兼容部分场景需要 RSC: 1 才返回 Flight 资源分片
+        # 兼容部分场景需要 RSC: 1 才返回 Flight 资源分片（同样支持软跳转跟进）
         try:
-            rsc_status, rsc_headers, rsc_body, rsc_url = self._http_get(url, rsc=True)
-            detect_challenge_or_auth_error(rsc_status, rsc_headers, rsc_body, rsc_url)
+            rsc_status, rsc_headers, rsc_body, _rsc_url, rsc_chunks = (
+                self._http_get_with_next_redirects(final_url or url, rsc=True)
+            )
             if rsc_status == 200 and rsc_body:
-                rsc_resources = parse_resources_from_rsc_chunks([rsc_body])
+                rsc_resources = parse_resources_from_rsc_chunks(rsc_chunks)
                 if rsc_resources is not None:
                     return rsc_resources
         except Re0ChallengeError as exc:
@@ -705,12 +812,10 @@ class Re0WebClient:
             self._trip_circuit(str(exc))
             raise
 
-        # 步骤 2：完整跟随同站页面，检查 HTML / RSC 中是否已直接露出 115 链接
+        # 步骤 2：完整跟随同站页面及 NEXT_REDIRECT（/resource/115/{slug} -> /resource/{slug}），检查是否已露出 115 链接
         try:
-            status2, headers2, body2, final_url2 = self._http_get(
-                resource_url,
-                rsc=False,
-                follow_redirects=True,
+            _status2, _headers2, body2, final_url2, _chunks2 = (
+                self._http_get_with_next_redirects(resource_url, rsc=False)
             )
             direct_final = parse_single_share_link(final_url2)
             if direct_final:
@@ -719,7 +824,6 @@ class Re0WebClient:
                     already_owned=True,
                     receive_code=direct_final.receive_code,
                 )
-            detect_challenge_or_auth_error(status2, headers2, body2, final_url2)
         except Re0ChallengeError as exc:
             self._trip_circuit(str(exc))
             raise
@@ -739,7 +843,7 @@ class Re0WebClient:
                 "该资源尚未解锁，纯 HTTP 模式无法提交页面交互解锁；请在设置中开启「启用 MP 浏览器上下文解锁」，或在浏览器解锁后粘贴 115 链接转存"
             )
 
-        return self._unlock_via_sdk_browser(resource_url)
+        return self._unlock_via_sdk_browser(final_url2 or resource_url)
 
     def _parse_cookie_items_for_browser(self) -> List[Dict[str, Any]]:
         """将 Cookie 字符串拆分为 Playwright 兼容的 cookie 字典列表。"""

@@ -60,7 +60,9 @@ export interface Re0ResourceItem {
   subtitle_type: string[]
   tags: string[]
   is_free: boolean
+  is_unlocked: boolean
   unlock_points: number
+  validate_status: string
   already_transferred: boolean
 }
 

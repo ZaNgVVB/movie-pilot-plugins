@@ -22,6 +22,7 @@ from tests.v3.re0transfer115.fixtures.re0_rsc_samples import (
     LOCKED_RESOURCE_HTML,
     UNLOCKED_RESOURCE_HTML,
     build_detail_html_with_resources,
+    build_next_redirect_html,
     build_search_html_with_media,
 )
 
@@ -204,3 +205,45 @@ def test_unlock_via_sdk_browser_clicks_confirm_and_blocks_cf() -> None:
     outcome = client.unlock_resource("free115slug01")
     assert outcome.already_owned is False
     assert outcome.share_url == "https://115cdn.com/s/sw3unlocked99?password=efgh"
+
+
+def test_get_resources_follows_next_redirect_and_handles_embedded_bracket_paren() -> None:
+    calls: List[str] = []
+    responses = [
+        _FakeResp(
+            status_code=200,
+            text=build_next_redirect_html("/movie/9cc95e4ddcdc11edb0c00242ac190003"),
+            url="https://re0.me/tmdb/movie/438631",
+        ),
+        _FakeResp(
+            status_code=200,
+            text=build_detail_html_with_resources(),
+            url="https://re0.me/movie/9cc95e4ddcdc11edb0c00242ac190003",
+        ),
+    ]
+    cfg = Re0TransferConfig(re0_cookie="token=ok")
+    client = Re0WebClient(cfg, http_client_factory=lambda: _FakeHttpClient(responses, calls))
+
+    resources = client.get_resources("movie", 438631)
+    assert calls == [
+        "https://re0.me/tmdb/movie/438631",
+        "https://re0.me/movie/9cc95e4ddcdc11edb0c00242ac190003",
+    ]
+    assert len(resources) == 2
+    assert resources[0].slug == "free115slug01"
+
+
+def test_unlock_follows_resource_next_redirect_to_short_slug_path() -> None:
+    calls: List[str] = []
+    responses = [
+        _FakeResp(status_code=200, text=build_next_redirect_html("/resource/free115slug01")),
+        _FakeResp(status_code=200, text=build_next_redirect_html("/resource/free115slug01")),
+        _FakeResp(status_code=200, text=UNLOCKED_RESOURCE_HTML),
+    ]
+    cfg = Re0TransferConfig(re0_cookie="token=ok")
+    client = Re0WebClient(cfg, http_client_factory=lambda: _FakeHttpClient(responses, calls))
+
+    outcome = client.unlock_resource("free115slug01")
+    assert outcome.already_owned is True
+    assert outcome.share_url == "https://115cdn.com/s/sw3testunlocked1?password=abcd"
+    assert "https://re0.me/resource/free115slug01" in calls

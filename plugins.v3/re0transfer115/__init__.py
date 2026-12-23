@@ -78,7 +78,7 @@ class Re0Transfer115(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "ZaNgVVB"
     author_url = "https://github.com/ZaNgVVB"
     plugin_config_prefix = "re0transfer115_"
@@ -591,7 +591,7 @@ class Re0Transfer115(_PluginBase):
                 items = fallback_items
                 used_mp_fallback = True
                 if not warning:
-                    warning = "re0.me 搜索页未直接返回条目，已使用 MoviePilot TMDB 搜索补全；点击条目可拉取 re0.me 115 资源"
+                    warning = "已通过 MoviePilot TMDB 检索影视条目，点击条目即可拉取 re0.me 上的 115 资源列表"
 
         return mp_schemas.Response(
             success=True,
