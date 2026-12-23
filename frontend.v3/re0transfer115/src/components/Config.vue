@@ -32,10 +32,11 @@ const DEFAULT_CONFIG: PluginConfigForm = {
 function mergeKnownConfig(raw?: Partial<PluginConfigForm>): PluginConfigForm {
   const next: PluginConfigForm = { ...DEFAULT_CONFIG }
   if (!raw) return next
-  const keys = Object.keys(DEFAULT_CONFIG) as Array<keyof PluginConfigForm>
-  for (const key of keys) {
-    if (raw[key] !== undefined && raw[key] !== null) {
-      ;(next as Record<string, unknown>)[key] = raw[key]
+  const target = next as unknown as Record<string, unknown>
+  const source = raw as unknown as Record<string, unknown>
+  for (const key of Object.keys(DEFAULT_CONFIG)) {
+    if (source[key] !== undefined && source[key] !== null) {
+      target[key] = source[key]
     }
   }
   return next
