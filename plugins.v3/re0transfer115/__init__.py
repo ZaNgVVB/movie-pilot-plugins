@@ -78,7 +78,7 @@ class Re0Transfer115(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "ZaNgVVB"
     author_url = "https://github.com/ZaNgVVB"
     plugin_config_prefix = "re0transfer115_"

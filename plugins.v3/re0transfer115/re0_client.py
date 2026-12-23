@@ -65,6 +65,54 @@ _TMDB_QUERY_PREFIX_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_EXTRACT_SHARE_URL_JS = r"""
+() => {
+    const valid = value => {
+        if (!value || typeof value !== 'string') return false;
+        try {
+            const url = new URL(value.trim());
+            return ['http:', 'https:'].includes(url.protocol) &&
+                /(^|\.)(115\.com|115cdn\.com|anxia\.com)$/i.test(url.hostname) &&
+                /^\/s\/[^/\s]+\/?$/.test(url.pathname) && !url.username && !url.password;
+        } catch { return false; }
+    };
+    for (const el of document.querySelectorAll('a[href], input, textarea')) {
+        const value = el.tagName === 'A' ? el.href : el.value;
+        if (valid(value)) return value.trim();
+    }
+    const text = document.body ? (document.body.innerText || '') : '';
+    for (const value of text.match(/https?:\/\/[^\s<>"']+/g) || []) {
+        if (valid(value)) return value.trim();
+    }
+    return null;
+}
+"""
+
+
+def _redact_secret_text(text: str, secret: str) -> str:
+    """确保异常文案中绝不包含用户 Cookie 原文。"""
+    msg = (text or "").strip()
+    if not msg:
+        return ""
+    clean_secret = (secret or "").strip()
+    if clean_secret:
+        msg = msg.replace(clean_secret, "***")
+        for pair in clean_secret.split(";"):
+            if "=" in pair:
+                val = pair.split("=", 1)[1].strip()
+                if len(val) >= 6:
+                    msg = msg.replace(val, "***")
+    return msg[:300]
+
+
+def _is_navigation_destroyed_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return (
+        "Execution context was destroyed" in msg
+        or "Cannot find context with specified id" in msg
+    )
+
+
 _CF_SIGNALS = (
     "just a moment...",
     "cf-turnstile",
@@ -846,8 +894,8 @@ class Re0WebClient:
         return self._unlock_via_sdk_browser(final_url2 or resource_url)
 
     def _parse_cookie_items_for_browser(self) -> List[Dict[str, Any]]:
-        """将 Cookie 字符串拆分为 Playwright 兼容的 cookie 字典列表。"""
-        host = urlsplit(self._config.normalized_base_url()).hostname or "re0.me"
+        """将 Cookie 字符串拆分为 Playwright `add_cookies` 兼容列表（使用 url 兼容 __Host-* Cookie）。"""
+        base_url = f"{self._config.normalized_base_url()}/"
         items: List[Dict[str, Any]] = []
         for pair in (self._config.re0_cookie or "").split(";"):
             part = pair.strip()
@@ -862,106 +910,194 @@ class Re0WebClient:
                 {
                     "name": name,
                     "value": value,
-                    "domain": host,
-                    "path": "/",
-                    "secure": True,
+                    "url": base_url,
                 }
             )
         return items
 
+    def _open_sdk_browser_context(self) -> Any:
+        """获取 MoviePilot V3 官方同步浏览器上下文管理器（不传递不支持的 cookies/browser_type）。"""
+        from contextlib import contextmanager
+
+        launcher = self._browser_context_launcher
+        proxy_url = self._resolve_mp_proxy()
+
+        if launcher is not None:
+            return launcher(headless=True)
+
+        try:
+            from app.sdk import browser as browser_sdk
+        except ImportError as exc:
+            raise Re0UnlockUnavailableError(
+                "当前运行环境缺少 MoviePilot V3 app.sdk.browser，无法执行页面交互解锁"
+            ) from exc
+
+        ctx_manager_fn = getattr(browser_sdk, "browser_context", None)
+        launch_fn = getattr(browser_sdk, "launch_browser_context", None)
+
+        if callable(ctx_manager_fn):
+            @contextmanager
+            def _managed() -> Any:
+                kwargs: Dict[str, Any] = {"headless": True}
+                if proxy_url:
+                    kwargs["proxy"] = proxy_url
+                try:
+                    cm = ctx_manager_fn(**kwargs)
+                except TypeError:
+                    cm = ctx_manager_fn(headless=True)
+                with cm as ctx:
+                    yield ctx
+
+            return _managed()
+
+        if callable(launch_fn):
+            @contextmanager
+            def _wrapped() -> Any:
+                kwargs: Dict[str, Any] = {"headless": True}
+                if proxy_url:
+                    kwargs["proxy"] = proxy_url
+                try:
+                    ctx = launch_fn(**kwargs)
+                except TypeError:
+                    ctx = launch_fn(headless=True)
+                try:
+                    yield ctx
+                finally:
+                    close_fn = getattr(ctx, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+            return _wrapped()
+
+        raise Re0UnlockUnavailableError(
+            "MoviePilot V3 app.sdk.browser 未暴露 browser_context 或 launch_browser_context"
+        )
+
+    def _extract_share_url_from_page(self, page: Any) -> Optional[str]:
+        """从浏览器当前页面 URL、DOM 元素或源码中提取 115 分享链接。"""
+        current_url = str(getattr(page, "url", "") or "")
+        direct = parse_single_share_link(current_url)
+        if direct:
+            return direct.normalized_url
+
+        if hasattr(page, "evaluate"):
+            try:
+                js_url = page.evaluate(_EXTRACT_SHARE_URL_JS)
+                if isinstance(js_url, str) and js_url.strip():
+                    parsed_js = parse_single_share_link(js_url)
+                    if parsed_js:
+                        return parsed_js.normalized_url
+            except Exception as exc:
+                if _is_navigation_destroyed_error(exc):
+                    raise
+
+        html = page.content() or ""
+        found_links, _ = extract_115_share_links(html)
+        if found_links:
+            return found_links[0].normalized_url
+        return None
+
     def _unlock_via_sdk_browser(self, resource_url: str) -> Re0UnlockOutcome:
-        """通过 MoviePilot V3 官方 `app.sdk.browser.launch_browser_context` 点击确认解锁。
+        """通过 MoviePilot V3 官方 `app.sdk.browser.browser_context` 注入 Cookie 并点击确认解锁。
 
         严格不执行任何验证码或 Cloudflare 绕过；一旦检测到人机校验或登录跳转立即中止。
         """
-        launcher = self._browser_context_launcher
-        if launcher is None:
-            try:
-                from app.sdk.browser import launch_browser_context
-
-                launcher = launch_browser_context
-            except ImportError as exc:
-                raise Re0UnlockUnavailableError(
-                    "当前运行环境缺少 MoviePilot V3 app.sdk.browser，无法执行页面交互解锁"
-                ) from exc
-
         cookies = self._parse_cookie_items_for_browser()
         try:
-            with launcher(cookies=cookies, browser_type="chromium") as ctx:
+            with self._open_sdk_browser_context() as ctx:
+                if cookies and hasattr(ctx, "add_cookies"):
+                    ctx.add_cookies(cookies)
+
                 page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
                 page.goto(resource_url, wait_until="domcontentloaded", timeout=25000)
 
-                content_lower = (page.content() or "")[:12000].lower()
-                current_url = str(getattr(page, "url", resource_url))
-                if any(sig in content_lower for sig in _CF_SIGNALS[:4]):
-                    err = Re0ChallengeError(
-                        "re0.me 在解锁页触发 Cloudflare/人机校验，已中止操作（不尝试绕过）"
-                    )
-                    self._trip_circuit(str(err))
-                    raise err
-                if urlsplit(current_url).path.rstrip("/") == "/login":
-                    raise Re0AuthError("re0.me 登录态已失效，请更新 Cookie")
-
-                # 先检查是否已直接显示或跳转为 115 分享链接
-                direct = parse_single_share_link(current_url)
-                if direct:
-                    return Re0UnlockOutcome(
-                        share_url=direct.normalized_url,
-                        already_owned=True,
-                        receive_code=direct.receive_code,
-                    )
-                existing_links, _ = extract_115_share_links(page.content() or "")
-                if existing_links:
-                    return Re0UnlockOutcome(
-                        share_url=existing_links[0].normalized_url,
-                        already_owned=True,
-                        receive_code=existing_links[0].receive_code,
-                    )
-
-                # 查找并点击站点“确认解锁”按钮
                 confirm_btn = page.get_by_role(
                     "button",
-                    name=re.compile(r"^(确认解锁|确定解锁|立即解锁|Confirm unlock)$"),
+                    name=re.compile(r"^(确认解锁|确定解锁|免费解锁|立即解锁|Confirm unlock)$"),
                 ).first
-                if not confirm_btn.is_visible():
-                    raise Re0UnlockUnavailableError(
-                        "页面未出现「确认解锁」按钮且未发现 115 分享链接，可能权限不足或页面结构已变更"
-                    )
 
-                confirm_btn.click(timeout=10000)
-                deadline = time.monotonic() + 20.0
+                submitted = False
+                deadline = time.monotonic() + 25.0
                 while time.monotonic() < deadline:
-                    now_url = str(getattr(page, "url", ""))
-                    parsed_now = parse_single_share_link(now_url)
-                    if parsed_now:
-                        return Re0UnlockOutcome(
-                            share_url=parsed_now.normalized_url,
-                            already_owned=False,
-                            receive_code=parsed_now.receive_code,
-                        )
-                    if urlsplit(now_url).path.rstrip("/") == "/login":
-                        raise Re0AuthError("re0.me 解锁时会话失效，请重新获取 Cookie")
+                    current_url = str(getattr(page, "url", resource_url) or "")
+                    if urlsplit(current_url).path.rstrip("/") == "/login":
+                        raise Re0AuthError("re0.me 登录态已失效，请更新 Cookie")
 
-                    html_now = page.content() or ""
-                    if any(sig in html_now[:12000].lower() for sig in _CF_SIGNALS[:4]):
-                        err = Re0ChallengeError("re0.me 解锁后触发人机校验，已中止")
+                    try:
+                        found_url = self._extract_share_url_from_page(page)
+                    except Exception as exc:
+                        if _is_navigation_destroyed_error(exc):
+                            page.wait_for_timeout(250)
+                            continue
+                        raise
+
+                    if found_url:
+                        parsed = parse_single_share_link(found_url)
+                        return Re0UnlockOutcome(
+                            share_url=parsed.normalized_url if parsed else found_url,
+                            already_owned=not submitted,
+                            receive_code=parsed.receive_code if parsed else "",
+                        )
+
+                    try:
+                        content_lower = (page.content() or "")[:12000].lower()
+                    except Exception as exc:
+                        if _is_navigation_destroyed_error(exc):
+                            page.wait_for_timeout(250)
+                            continue
+                        raise
+
+                    if any(sig in content_lower for sig in _CF_SIGNALS[:4]):
+                        err = Re0ChallengeError(
+                            "re0.me 在解锁页触发 Cloudflare/人机校验，已中止操作（不尝试绕过）"
+                        )
                         self._trip_circuit(str(err))
                         raise err
 
-                    found_links, _ = extract_115_share_links(html_now)
-                    if found_links:
-                        return Re0UnlockOutcome(
-                            share_url=found_links[0].normalized_url,
-                            already_owned=False,
-                            receive_code=found_links[0].receive_code,
-                        )
-                    page.wait_for_timeout(300)
+                    # 检测站点自身返回的错误 Toast（如积分不足、权限受限）
+                    if hasattr(page, "locator"):
+                        try:
+                            danger = page.locator('[data-slot="toast"].toast--danger').first
+                            if danger.is_visible():
+                                toast_text = (danger.inner_text() or "").strip()
+                                if toast_text:
+                                    raise Re0Error(f"re0.me 解锁失败：{toast_text}")
+                        except Re0Error:
+                            raise
+                        except Exception:
+                            pass
 
-                raise Re0Error("点击确认解锁后超时未能提取到 115 分享链接")
+                    if not submitted:
+                        try:
+                            btn_visible = confirm_btn.is_visible()
+                            btn_enabled = (
+                                confirm_btn.is_enabled()
+                                if hasattr(confirm_btn, "is_enabled")
+                                else True
+                            )
+                        except Exception:
+                            btn_visible = False
+                            btn_enabled = False
+
+                        if btn_visible and btn_enabled:
+                            confirm_btn.click(timeout=10000)
+                            submitted = True
+                            deadline = time.monotonic() + 25.0
+
+                    page.wait_for_timeout(250)
+
+                detail = (
+                    "点击确认解锁后超时未能提取到 115 分享链接"
+                    if submitted
+                    else "页面未出现「确认解锁」按钮且未发现 115 分享链接，可能登录态不足或需在网页端解锁"
+                )
+                raise Re0UnlockUnavailableError(detail)
         except Re0Error:
             raise
         except Exception as exc:
-            raise Re0Error(f"浏览器上下文解锁失败：{type(exc).__name__}") from exc
+            detail = _redact_secret_text(str(exc), self._config.re0_cookie)
+            suffix = f"：{detail}" if detail else ""
+            raise Re0Error(f"浏览器上下文解锁失败：{type(exc).__name__}{suffix}") from exc
 
     def probe_session(self) -> Dict[str, Any]:
         """只读探测 re0.me 连通性与 Cookie 配置状态（不触发任何解锁）。"""

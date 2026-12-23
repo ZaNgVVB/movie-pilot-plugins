@@ -190,13 +190,21 @@ def test_unlock_via_sdk_browser_clicks_confirm_and_blocks_cf() -> None:
         def wait_for_timeout(self, _ms: int) -> None:
             pass
 
-    @contextmanager
-    def _fake_launcher(cookies: Any = None, browser_type: str = "chromium"):
-        assert cookies and browser_type == "chromium"
-        ctx = type("Ctx", (), {"pages": [_FakePage()]})()
-        yield ctx
+    added_cookies: List[Dict[str, Any]] = []
 
-    cfg = Re0TransferConfig(re0_cookie="token=ok", re0_enable_browser_unlock=True)
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.pages = [_FakePage()]
+
+        def add_cookies(self, items: List[Dict[str, Any]]) -> None:
+            added_cookies.extend(items)
+
+    @contextmanager
+    def _fake_launcher(*, headless: bool = True):
+        assert headless is True
+        yield _FakeCtx()
+
+    cfg = Re0TransferConfig(re0_cookie="token=ok; __Host-sid=abc", re0_enable_browser_unlock=True)
     client = Re0WebClient(
         cfg,
         http_client_factory=lambda: _FakeHttpClient(responses, calls),
@@ -205,6 +213,9 @@ def test_unlock_via_sdk_browser_clicks_confirm_and_blocks_cf() -> None:
     outcome = client.unlock_resource("free115slug01")
     assert outcome.already_owned is False
     assert outcome.share_url == "https://115cdn.com/s/sw3unlocked99?password=efgh"
+    assert len(added_cookies) == 2
+    assert added_cookies[1]["name"] == "__Host-sid"
+    assert added_cookies[1]["url"] == "https://re0.me/"
 
 
 def test_get_resources_follows_next_redirect_and_handles_embedded_bracket_paren() -> None:
