@@ -53,10 +53,14 @@ from .schemas import (
     ShareTransferRequest,
     SingleShareTransferResult,
     SubscribeSyncRunResponse,
+    TaskListResponse,
+    TaskStepItem,
     TransferHistoryRecord,
+    TransferTaskState,
 )
 from .share_links import extract_115_share_links, parse_single_share_link
 from .subscribe_sync import SubscribeAutoTransferEngine
+from .task_manager import TaskTimelineTracker, TransferTaskManager
 
 
 _HISTORY_KEY = "transfer_history"
@@ -78,7 +82,7 @@ class Re0Transfer115(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.0.3"
+    plugin_version = "1.1.0"
     plugin_author = "ZaNgVVB"
     author_url = "https://github.com/ZaNgVVB"
     plugin_config_prefix = "re0transfer115_"
@@ -92,6 +96,7 @@ class Re0Transfer115(_PluginBase):
         self._re0_client: Optional[Re0WebClient] = None
         self._p115_service: Optional[P115TransferService] = None
         self._sub_engine: Optional[SubscribeAutoTransferEngine] = None
+        self._task_manager: Optional[TransferTaskManager] = None
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """初始化或热重载插件配置与实例级服务（支持重复调用）。"""
@@ -112,6 +117,7 @@ class Re0Transfer115(_PluginBase):
             record_transfer=self._record_transfer,
             notifier=self._send_notify,
         )
+        self._task_manager = TransferTaskManager()
 
         # 一次性“立即执行订阅巡检”开关：交给宿主一次性调度器，避免阻塞 init_plugin
         if self._cfg.enabled and self._cfg.onlyonce:
@@ -235,6 +241,14 @@ class Re0Transfer115(_PluginBase):
                 "response_model": mp_schemas.Response[Re0TransferResult],
             },
             {
+                "path": "/re0/transfer/async",
+                "endpoint": self.api_re0_transfer_async,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "提交异步 re0.me 解锁并转存任务（实时时间轴）",
+                "response_model": mp_schemas.Response[TransferTaskState],
+            },
+            {
                 "path": "/share/parse",
                 "endpoint": self.api_parse_share_links,
                 "methods": ["POST"],
@@ -257,6 +271,38 @@ class Re0Transfer115(_PluginBase):
                 "auth": "bear",
                 "summary": "执行单条或批量 115 分享链接的整包或选文件转存",
                 "response_model": mp_schemas.Response[BatchShareTransferResponse],
+            },
+            {
+                "path": "/share/transfer/async",
+                "endpoint": self.api_transfer_share_async,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "提交异步 115 分享链接转存任务（实时时间轴）",
+                "response_model": mp_schemas.Response[TransferTaskState],
+            },
+            {
+                "path": "/tasks",
+                "endpoint": self.api_list_tasks,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询异步转存任务列表与实时进度",
+                "response_model": mp_schemas.Response[TaskListResponse],
+            },
+            {
+                "path": "/tasks/{task_id}",
+                "endpoint": self.api_get_task,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询单个转存任务的实时时间轴步骤",
+                "response_model": mp_schemas.Response[TransferTaskState],
+            },
+            {
+                "path": "/tasks/{task_id}/retry",
+                "endpoint": self.api_retry_task,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重试失败的异步转存任务",
+                "response_model": mp_schemas.Response[TransferTaskState],
             },
             {
                 "path": "/subscribe/run",
@@ -312,12 +358,35 @@ class Re0Transfer115(_PluginBase):
                     remove_fn(self.__class__.__name__, job_id)
                 except Exception:
                     pass
+        if self._task_manager is not None:
+            self._task_manager.stop()
         if self._p115_service is not None:
             self._p115_service.close()
 
     # ------------------------------------------------------------------
     # 内部辅助：服务懒初始化、跨插件配置读取、持久化去重与通知
     # ------------------------------------------------------------------
+
+    def _ensure_task_manager(self) -> TransferTaskManager:
+        if self._task_manager is None:
+            self._task_manager = TransferTaskManager()
+        return self._task_manager
+
+    @staticmethod
+    def _make_progress_callback(tracker: TaskTimelineTracker):
+        def _callback(stage: str, state: str, detail: str) -> None:
+            if state == "start":
+                tracker.start_step(stage, detail)
+            elif state == "update":
+                tracker.update_step(stage, detail)
+            elif state == "done":
+                tracker.complete_step(stage, detail)
+            elif state == "skip":
+                tracker.skip_step(stage, detail)
+            elif state == "fail":
+                tracker.fail_step(stage, detail)
+
+        return _callback
 
     def _ensure_services(self) -> Tuple[Re0WebClient, P115TransferService, SubscribeAutoTransferEngine]:
         if self._re0_client is None:
@@ -410,6 +479,9 @@ class Re0Transfer115(_PluginBase):
         status: str = "success",
         message: str = "",
         organized: bool = False,
+        task_id: str = "",
+        total_duration_ms: Optional[int] = None,
+        steps: Optional[List[TaskStepItem]] = None,
     ) -> TransferHistoryRecord:
         record = TransferHistoryRecord(
             id=uuid.uuid4().hex[:12],
@@ -425,6 +497,9 @@ class Re0Transfer115(_PluginBase):
             status=status,  # type: ignore[arg-type]
             message=message,
             organized=bool(organized),
+            task_id=task_id,
+            total_duration_ms=total_duration_ms,
+            steps=[step.model_copy() for step in (steps or [])],
         )
         with self._data_lock:
             history = self._load_history_raw()
@@ -643,6 +718,421 @@ class Re0Transfer115(_PluginBase):
                 tmdb_id=tid,
                 resources=resources,
             ),
+        )
+
+    def _submit_re0_transfer_task(self, payload_dict: Dict[str, Any]) -> TransferTaskState:
+        """创建并入队一个异步 Re0 解锁转存时间轴任务。"""
+        payload = Re0TransferRequest.model_validate(payload_dict)
+        re0_client, p115_service, _ = self._ensure_services()
+        manager = self._ensure_task_manager()
+        resolved_dir = self._cfg.resolve_target_dir(
+            category=payload.category or (payload.media_type if payload.media_type != "default" else None),
+            override_dir=payload.target_dir,
+        )
+
+        steps = [
+            ("validate", "积分与参数校验"),
+            ("fetch_resource", "检查 re0.me 资源页"),
+            ("browser_unlock", "浏览器上下文解锁"),
+            ("resolve_folder", "定位 115 目标目录"),
+            ("share_snap", "读取 115 分享快照"),
+            ("share_receive", "转存至 115 网盘"),
+            ("mp_organize", "触发 MP 媒体整理"),
+        ]
+
+        def _runner(tracker: TaskTimelineTracker) -> None:
+            cb = self._make_progress_callback(tracker)
+            tracker.start_step("validate", "校验资源标识、积分权限与目标目录")
+            if payload.unlock_points > 0 and not payload.confirm_paid:
+                msg = f"付费资源需消耗 {payload.unlock_points} 积分，尚未二次确认"
+                tracker.fail_step("validate", msg)
+                tracker.set_metadata(message=msg)
+                return
+            points_note = (
+                f"已确认允许消耗 {payload.unlock_points} 积分"
+                if payload.unlock_points > 0
+                else "免费或已解锁资源（0 积分）"
+            )
+            tracker.complete_step("validate", f"{points_note} · 目标目录 {resolved_dir}")
+
+            share_url = ""
+            receive_code = ""
+            already_owned = True
+            if payload.direct_share_url:
+                tracker.start_step("fetch_resource", "校验提供的 115 直链")
+                parsed_direct = parse_single_share_link(payload.direct_share_url)
+                if not parsed_direct:
+                    msg = "提供的直链不是有效的 115 分享链接"
+                    tracker.fail_step("fetch_resource", msg)
+                    tracker.set_metadata(message=msg)
+                    return
+                share_url = parsed_direct.normalized_url
+                receive_code = parsed_direct.receive_code
+                tracker.complete_step("fetch_resource", f"命中直链 {parsed_direct.share_code}")
+                tracker.skip_step("browser_unlock", "已提供 115 直链，跳过浏览器解锁")
+            else:
+                try:
+                    outcome = re0_client.unlock_resource(payload.slug, on_progress=cb)
+                    share_url = outcome.share_url
+                    receive_code = outcome.receive_code
+                    already_owned = outcome.already_owned
+                except (Re0ChallengeError, Re0AuthError) as exc:
+                    self._send_notify(f"{self.plugin_name}：re0.me 解锁受阻", str(exc))
+                    tracker.set_metadata(message=str(exc))
+                    self._record_transfer(
+                        source="re0_manual",
+                        title=payload.title or payload.slug,
+                        media_type=payload.media_type,
+                        media_identity=f"themoviedb:{payload.tmdb_id}" if payload.tmdb_id else "",
+                        slug=payload.slug,
+                        unlock_points=0,
+                        target_dir=resolved_dir,
+                        status="failed",
+                        message=str(exc),
+                        organized=False,
+                        task_id=tracker.task_id,
+                        total_duration_ms=tracker.total_duration_ms(),
+                        steps=tracker.snapshot_steps(),
+                    )
+                    raise
+                except Re0Error as exc:
+                    tracker.set_metadata(message=str(exc))
+                    self._record_transfer(
+                        source="re0_manual",
+                        title=payload.title or payload.slug,
+                        media_type=payload.media_type,
+                        media_identity=f"themoviedb:{payload.tmdb_id}" if payload.tmdb_id else "",
+                        slug=payload.slug,
+                        unlock_points=0,
+                        target_dir=resolved_dir,
+                        status="failed",
+                        message=str(exc),
+                        organized=False,
+                        task_id=tracker.task_id,
+                        total_duration_ms=tracker.total_duration_ms(),
+                        steps=tracker.snapshot_steps(),
+                    )
+                    raise
+
+            category = payload.category or (
+                payload.media_type if payload.media_type != "default" else None
+            )
+            transfer_res = p115_service.transfer_share(
+                share_url,
+                receive_code=receive_code,
+                target_dir=payload.target_dir,
+                category=category,
+                auto_organize=payload.auto_organize,
+                on_progress=cb,
+            )
+
+            spent_points = 0 if already_owned else payload.unlock_points
+            tracker.set_metadata(
+                target_dir=transfer_res.target_dir or resolved_dir,
+                share_code=transfer_res.share_code,
+                unlock_points=spent_points,
+                organized=transfer_res.organized,
+                message=transfer_res.message,
+                share_results=[transfer_res],
+            )
+            self._record_transfer(
+                source="re0_manual",
+                title=payload.title or payload.slug,
+                media_type=payload.media_type,
+                media_identity=f"themoviedb:{payload.tmdb_id}" if payload.tmdb_id else "",
+                slug=payload.slug,
+                share_code=transfer_res.share_code,
+                unlock_points=spent_points,
+                target_dir=transfer_res.target_dir or resolved_dir,
+                status="success" if transfer_res.success else "failed",
+                message=transfer_res.message,
+                organized=transfer_res.organized,
+                task_id=tracker.task_id,
+                total_duration_ms=tracker.total_duration_ms(),
+                steps=tracker.snapshot_steps(),
+            )
+
+        return manager.submit(
+            task_type="re0_transfer",
+            title=payload.title or payload.slug,
+            steps=steps,
+            runner=_runner,
+            target_dir=resolved_dir,
+            slug=payload.slug,
+            unlock_points=payload.unlock_points,
+            retry_payload=payload.model_dump(),
+            retry_submitter=self._submit_re0_transfer_task,
+        )
+
+    def api_re0_transfer_async(
+        self,
+        payload: Re0TransferRequest,
+    ) -> mp_schemas.Response[TransferTaskState]:
+        """提交异步 re0.me 解锁并转存任务；付费资源未确认前先返回二次确认状态。"""
+        if payload.unlock_points > 0 and not payload.confirm_paid:
+            return mp_schemas.Response(
+                success=True,
+                message=f"该资源需要消耗 {payload.unlock_points} 积分，请二次确认后再解锁转存",
+                data=TransferTaskState(
+                    task_id="",
+                    task_type="re0_transfer",
+                    title=payload.title or payload.slug,
+                    status="confirmation_required",
+                    slug=payload.slug,
+                    unlock_points=payload.unlock_points,
+                    requires_confirmation=True,
+                    message="付费积分资源需要显式二次确认",
+                ),
+            )
+        state = self._submit_re0_transfer_task(payload.model_dump())
+        return mp_schemas.Response(
+            success=True,
+            message="已提交解锁转存任务",
+            data=state,
+        )
+
+    def _submit_share_transfer_task(self, payload_dict: Dict[str, Any]) -> TransferTaskState:
+        """创建并入队一个异步 115 分享链接转存时间轴任务（单条精细步骤 / 批量汇总步骤）。"""
+        payload = ShareTransferRequest.model_validate(payload_dict)
+        _, p115_service, _ = self._ensure_services()
+        manager = self._ensure_task_manager()
+        resolved_dir = self._cfg.resolve_target_dir(
+            category=payload.category,
+            override_dir=payload.target_dir,
+        )
+
+        # 预解析用于确定任务标题与单条/批量步骤形态
+        pre_targets: List[Tuple[str, str, List[str], str]] = []
+        if payload.url and payload.url.strip():
+            parsed = parse_single_share_link(payload.url, receive_code=payload.receive_code)
+            if parsed:
+                pre_targets.append(
+                    (parsed.normalized_url, parsed.receive_code, list(payload.file_ids or []), parsed.share_code)
+                )
+        else:
+            parsed_items, _ = extract_115_share_links(payload.text)
+            for idx, item in enumerate(parsed_items):
+                fids = list(payload.file_ids or []) if len(parsed_items) == 1 and idx == 0 else []
+                pre_targets.append((item.normalized_url, item.receive_code, fids, item.share_code))
+
+        is_batch = len(pre_targets) > 1
+        title = (
+            f"批量 115 分享转存（{len(pre_targets)} 条）"
+            if is_batch
+            else (f"115 分享 {pre_targets[0][3]}" if pre_targets else "115 分享链接转存")
+        )
+
+        if is_batch:
+            steps = [
+                ("parse_links", "批量提取 115 分享链接"),
+                ("resolve_folder", "定位 115 目标目录"),
+                ("transfer_batch", "逐条转存至 115 网盘"),
+                ("mp_organize", "触发 MP 媒体整理"),
+            ]
+        else:
+            steps = [
+                ("parse_links", "提取并校验 115 分享链接"),
+                ("resolve_folder", "定位 115 目标目录"),
+                ("share_snap", "读取 115 分享快照"),
+                ("share_receive", "转存至 115 网盘"),
+                ("mp_organize", "触发 MP 媒体整理"),
+            ]
+
+        def _runner(tracker: TaskTimelineTracker) -> None:
+            tracker.start_step("parse_links", "正在解析 115 分享链接与提取码")
+            if not pre_targets:
+                msg = "未识别到有效的 115 分享链接（支持 115.com / 115cdn.com / anxia.com）"
+                tracker.fail_step("parse_links", msg)
+                tracker.set_metadata(message=msg)
+                return
+
+            if not is_batch:
+                share_url, receive_code, fids, share_code = pre_targets[0]
+                code_hint = "已提取访问码" if receive_code else "无访问码"
+                sel_hint = f" · 勾选 {len(fids)} 项" if fids else " · 整包转存"
+                tracker.complete_step("parse_links", f"分享码 {share_code}（{code_hint}{sel_hint}）")
+
+                cb = self._make_progress_callback(tracker)
+                res = p115_service.transfer_share(
+                    share_url,
+                    receive_code=receive_code,
+                    file_ids=fids,
+                    target_dir=payload.target_dir,
+                    category=payload.category,
+                    auto_organize=payload.auto_organize,
+                    on_progress=cb,
+                )
+                tracker.set_metadata(
+                    target_dir=res.target_dir or resolved_dir,
+                    share_code=res.share_code or share_code,
+                    organized=res.organized,
+                    message=res.message,
+                    share_results=[res],
+                )
+                self._record_transfer(
+                    source="share_link",
+                    title=f"115 分享 {res.share_code or share_code}",
+                    share_code=res.share_code or share_code,
+                    target_dir=res.target_dir or resolved_dir,
+                    status="success" if res.success else "failed",
+                    message=res.message,
+                    organized=res.organized,
+                    task_id=tracker.task_id,
+                    total_duration_ms=tracker.total_duration_ms(),
+                    steps=tracker.snapshot_steps(),
+                )
+                return
+
+            # 批量多链接路径
+            tracker.complete_step("parse_links", f"成功识别 {len(pre_targets)} 条 115 分享链接")
+            tracker.start_step("resolve_folder", f"解析 115 凭据并定位目录 {resolved_dir}")
+            try:
+                handle = p115_service.resolve_handle()
+                target_cid = p115_service.ensure_target_folder(handle, resolved_dir)
+                tracker.complete_step("resolve_folder", f"目标目录 {resolved_dir} (cid={target_cid})")
+            except P115ServiceError as exc:
+                tracker.fail_step("resolve_folder", str(exc))
+                tracker.set_metadata(message=str(exc))
+                return
+
+            should_organize = (
+                self._cfg.auto_organize if payload.auto_organize is None else bool(payload.auto_organize)
+            )
+            tracker.start_step("transfer_batch", f"准备依次转存 {len(pre_targets)} 条 115 分享")
+            results: List[SingleShareTransferResult] = []
+            succeeded = 0
+            failed = 0
+            for idx, (share_url, receive_code, fids, share_code) in enumerate(pre_targets, start=1):
+                tracker.update_step(
+                    "transfer_batch",
+                    f"正在处理第 {idx}/{len(pre_targets)} 条：{share_code}（已成功 {succeeded}，失败 {failed}）",
+                )
+                # 单条内关闭重复触发整理，批量完成后统一触发一次整理
+                res = p115_service.transfer_share(
+                    share_url,
+                    receive_code=receive_code,
+                    file_ids=fids,
+                    target_dir=resolved_dir,
+                    category=payload.category,
+                    auto_organize=False,
+                )
+                results.append(res)
+                if res.success:
+                    succeeded += 1
+                else:
+                    failed += 1
+                tracker.set_metadata(share_results=results)
+
+            batch_summary = f"批量处理 {len(results)} 条：成功 {succeeded} 条，失败 {failed} 条"
+            if failed == len(results):
+                tracker.fail_step("transfer_batch", batch_summary)
+            else:
+                tracker.complete_step("transfer_batch", batch_summary)
+
+            organized = False
+            if should_organize and succeeded > 0:
+                tracker.start_step("mp_organize", f"正在触发 MoviePilot 媒体整理（{resolved_dir}）")
+                organized = p115_service._maybe_trigger_organize(handle, resolved_dir, True)
+                tracker.complete_step(
+                    "mp_organize",
+                    "已触发 MoviePilot 媒体整理任务" if organized else "批量转存已完成；MP 整理交由监控接管",
+                )
+            else:
+                reason = "批量均失败，跳过整理" if succeeded == 0 else "未开启自动整理，交由现有 MP / P115StrmHelper 监控接管"
+                tracker.skip_step("mp_organize", reason)
+
+            tracker.set_metadata(
+                target_dir=resolved_dir,
+                organized=organized,
+                message=batch_summary,
+                share_results=results,
+            )
+            self._record_transfer(
+                source="share_link",
+                title=title,
+                share_code=",".join(r.share_code for r in results[:3] if r.share_code),
+                target_dir=resolved_dir,
+                status="success" if failed == 0 else "failed",
+                message=batch_summary,
+                organized=organized,
+                task_id=tracker.task_id,
+                total_duration_ms=tracker.total_duration_ms(),
+                steps=tracker.snapshot_steps(),
+            )
+
+        return manager.submit(
+            task_type="share_transfer",
+            title=title,
+            steps=steps,
+            runner=_runner,
+            target_dir=resolved_dir,
+            retry_payload=payload.model_dump(),
+            retry_submitter=self._submit_share_transfer_task,
+        )
+
+    def api_transfer_share_async(
+        self,
+        payload: ShareTransferRequest,
+    ) -> mp_schemas.Response[TransferTaskState]:
+        """提交异步 115 分享链接转存任务并返回初始时间轴状态。"""
+        if not (payload.url and payload.url.strip()):
+            parsed_items, _ = extract_115_share_links(payload.text)
+            if not parsed_items:
+                return mp_schemas.Response(
+                    success=False,
+                    message="未在输入文本中识别到有效的 115 分享链接",
+                    data=None,
+                )
+        elif not parse_single_share_link(payload.url, receive_code=payload.receive_code):
+            return mp_schemas.Response(
+                success=False,
+                message="输入的 URL 不是有效的 115 分享链接（支持 115.com / 115cdn.com / anxia.com）",
+                data=None,
+            )
+
+        state = self._submit_share_transfer_task(payload.model_dump())
+        return mp_schemas.Response(
+            success=True,
+            message="已提交 115 转存任务",
+            data=state,
+        )
+
+    def api_list_tasks(self, limit: int = 20) -> mp_schemas.Response[TaskListResponse]:
+        """查询当前运行中、排队中与最近完成的异步转存任务。"""
+        manager = self._ensure_task_manager()
+        running, queued, items = manager.list_tasks(limit=limit)
+        return mp_schemas.Response(
+            success=True,
+            message="",
+            data=TaskListResponse(running_count=running, queued_count=queued, items=items),
+        )
+
+    def api_get_task(self, task_id: str) -> mp_schemas.Response[TransferTaskState]:
+        """查询单个异步任务的实时时间轴步骤详情。"""
+        manager = self._ensure_task_manager()
+        state = manager.get_task(task_id)
+        if state is None:
+            return mp_schemas.Response(
+                success=False,
+                message="任务不存在或已被清理，可在历史记录中查看已完成任务",
+                data=None,
+            )
+        return mp_schemas.Response(success=True, message="", data=state)
+
+    def api_retry_task(self, task_id: str) -> mp_schemas.Response[TransferTaskState]:
+        """重新排队执行指定的失败任务。"""
+        manager = self._ensure_task_manager()
+        new_state = manager.retry(task_id)
+        if new_state is None:
+            return mp_schemas.Response(
+                success=False,
+                message="该任务不支持重试或记录已过期",
+                data=None,
+            )
+        return mp_schemas.Response(
+            success=True,
+            message="已重新加入串行转存队列",
+            data=new_state,
         )
 
     def api_re0_transfer(

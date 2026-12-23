@@ -148,6 +148,44 @@ export interface BatchShareTransferResponse {
   results: SingleShareTransferResult[]
 }
 
+export interface TaskStepItem {
+  key: string
+  title: string
+  status: 'pending' | 'running' | 'success' | 'skipped' | 'failed'
+  started_at: string
+  finished_at: string
+  duration_ms: number | null
+  detail: string
+}
+
+export interface TransferTaskState {
+  task_id: string
+  task_type: 're0_transfer' | 'share_transfer'
+  title: string
+  status: 'queued' | 'running' | 'success' | 'failed' | 'confirmation_required'
+  queue_position: number
+  created_at: string
+  started_at: string
+  finished_at: string
+  total_duration_ms: number | null
+  target_dir: string
+  share_code: string
+  slug: string
+  unlock_points: number
+  requires_confirmation: boolean
+  organized: boolean
+  can_retry: boolean
+  message: string
+  steps: TaskStepItem[]
+  share_results: SingleShareTransferResult[]
+}
+
+export interface TaskListResponse {
+  running_count: number
+  queued_count: number
+  items: TransferTaskState[]
+}
+
 export interface TransferHistoryRecord {
   id: string
   created_at: string
@@ -162,6 +200,9 @@ export interface TransferHistoryRecord {
   status: 'success' | 'failed' | 'skipped'
   message: string
   organized: boolean
+  task_id?: string
+  total_duration_ms?: number | null
+  steps?: TaskStepItem[]
 }
 
 export interface HistoryListResponse {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
 import { createPluginApi, formatBytes } from '../api/client'
+import TimelineDialog from './TimelineDialog.vue'
 import type {
   BatchShareTransferResponse,
   ConfigProbeResponse,
@@ -14,12 +15,13 @@ import type {
   Re0ResourceItem,
   Re0ResourceListResponse,
   Re0SearchResponse,
-  Re0TransferResult,
   ShareFileNode,
   ShareLinkParseResponse,
   SharePreviewResponse,
   SubscribeSyncRunResponse,
+  TaskListResponse,
   TransferHistoryRecord,
+  TransferTaskState,
 } from '../types/plugin'
 
 const props = withDefaults(
@@ -99,6 +101,37 @@ const historyLoading = ref(false)
 const historyFilter = ref('')
 const historyItems = ref<TransferHistoryRecord[]>([])
 const historyTotal = ref(0)
+
+// 实时时间轴任务状态与轮询管理
+const timelineDialog = ref(false)
+const activeTask = ref<TransferTaskState | null>(null)
+const retryingTask = ref(false)
+const taskRunningCount = ref(0)
+const taskQueuedCount = ref(0)
+const latestMemoryTask = ref<TransferTaskState | null>(null)
+let taskPollTimer: ReturnType<typeof setInterval> | null = null
+
+const headerTaskChip = computed(() => {
+  if (taskRunningCount.value > 0 || taskQueuedCount.value > 0) {
+    const parts: string[] = []
+    if (taskRunningCount.value > 0) parts.push(`执行中 ${taskRunningCount.value}`)
+    if (taskQueuedCount.value > 0) parts.push(`排队 ${taskQueuedCount.value}`)
+    return {
+      color: 'primary',
+      active: true,
+      label: `任务：${parts.join(' / ')}`,
+    }
+  }
+  const latest = latestMemoryTask.value
+  if (!latest) return null
+  if (latest.status === 'success') {
+    return { color: 'success', active: false, label: '最近任务：已完成' }
+  }
+  if (latest.status === 'failed') {
+    return { color: 'error', active: false, label: '最近任务：失败' }
+  }
+  return null
+})
 
 const searchTypeOptions = [
   { title: '全部（影/剧）', value: 'multi' },
@@ -255,6 +288,150 @@ async function selectMediaItem(item: Re0MediaItem) {
   }
 }
 
+function stopTaskPolling() {
+  if (taskPollTimer !== null) {
+    clearInterval(taskPollTimer)
+    taskPollTimer = null
+  }
+}
+
+async function refreshTaskList() {
+  try {
+    const res = await pluginApi.value.get<TaskListResponse>('tasks', { limit: 10 })
+    if (res.success && res.data) {
+      taskRunningCount.value = res.data.running_count
+      taskQueuedCount.value = res.data.queued_count
+      if (res.data.items.length > 0) {
+        const runningItem =
+          res.data.items.find(t => t.status === 'running') ||
+          res.data.items.find(t => t.status === 'queued') ||
+          res.data.items[0]
+        latestMemoryTask.value = runningItem
+      }
+      if (res.data.running_count === 0 && res.data.queued_count === 0) {
+        const cur = activeTask.value
+        if (!cur || (cur.status !== 'queued' && cur.status !== 'running')) {
+          stopTaskPolling()
+        }
+      }
+    }
+  } catch {
+    // 忽略次要轮询异常
+  }
+}
+
+function applyFinishedTaskEffects(task: TransferTaskState) {
+  if (task.task_type === 're0_transfer' && task.status === 'success' && task.slug) {
+    const hit = resourceList.value.find(item => item.slug === task.slug)
+    if (hit) {
+      hit.already_transferred = true
+    }
+  }
+  if (task.task_type === 'share_transfer' && task.share_results.length > 0) {
+    const succeeded = task.share_results.filter(r => r.success).length
+    batchTransferResult.value = {
+      total: task.share_results.length,
+      succeeded,
+      failed: task.share_results.length - succeeded,
+      results: task.share_results,
+    }
+  }
+  if (task.status === 'success') {
+    notify('success', task.message || `任务已完成：${task.title}`)
+    emit('action')
+  } else if (task.status === 'failed') {
+    notify('error', task.message || `任务执行失败：${task.title}`)
+  }
+  loadHistory()
+  loadStatus()
+}
+
+function startTaskPolling(taskId: string) {
+  stopTaskPolling()
+  const poll = async () => {
+    try {
+      const [detailRes] = await Promise.all([
+        pluginApi.value.get<TransferTaskState>(`tasks/${taskId}`),
+        refreshTaskList(),
+      ])
+      if (detailRes.success && detailRes.data) {
+        const prevStatus = activeTask.value?.status
+        activeTask.value = detailRes.data
+        latestMemoryTask.value = detailRes.data
+        const finished = detailRes.data.status === 'success' || detailRes.data.status === 'failed'
+        if (finished) {
+          if (prevStatus === 'queued' || prevStatus === 'running') {
+            applyFinishedTaskEffects(detailRes.data)
+          }
+          if (taskRunningCount.value === 0 && taskQueuedCount.value === 0) {
+            stopTaskPolling()
+          }
+        }
+      }
+    } catch {
+      // 保留下一轮重试，避免网络抖动中断监控
+    }
+  }
+  taskPollTimer = setInterval(poll, 800)
+}
+
+function openTaskTimeline(task: TransferTaskState) {
+  activeTask.value = task
+  timelineDialog.value = true
+  if (task.task_id && (task.status === 'queued' || task.status === 'running')) {
+    startTaskPolling(task.task_id)
+  }
+}
+
+function openLatestTaskDialog() {
+  const target = activeTask.value || latestMemoryTask.value
+  if (!target) return
+  openTaskTimeline(target)
+}
+
+function openHistoryTimeline(rec: TransferHistoryRecord) {
+  activeTask.value = {
+    task_id: rec.task_id || rec.id,
+    task_type: rec.source === 'share_link' ? 'share_transfer' : 're0_transfer',
+    title: rec.title,
+    status: rec.status === 'failed' ? 'failed' : 'success',
+    queue_position: 0,
+    created_at: rec.created_at,
+    started_at: rec.created_at,
+    finished_at: rec.created_at,
+    total_duration_ms: rec.total_duration_ms ?? null,
+    target_dir: rec.target_dir,
+    share_code: rec.share_code,
+    slug: rec.slug,
+    unlock_points: rec.unlock_points,
+    requires_confirmation: false,
+    organized: rec.organized,
+    can_retry: false,
+    message: rec.message,
+    steps: rec.steps || [],
+    share_results: [],
+  }
+  timelineDialog.value = true
+}
+
+async function handleRetryTask(taskId: string) {
+  retryingTask.value = true
+  try {
+    const res = await pluginApi.value.post<TransferTaskState>(`tasks/${taskId}/retry`)
+    if (res.success && res.data) {
+      latestMemoryTask.value = res.data
+      openTaskTimeline(res.data)
+      await refreshTaskList()
+    } else {
+      notify('error', res.message || '重试任务失败')
+    }
+  } catch (err) {
+    notify('error', `重试任务异常：${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    retryingTask.value = false
+  }
+}
+
 async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = false) {
   if (resource.unlock_points > 0 && !confirmedPaid) {
     if (hostConfirm) {
@@ -273,7 +450,7 @@ async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = fal
 
   transferringSlug.value = resource.slug
   try {
-    const res = await pluginApi.value.post<Re0TransferResult>('re0/transfer', {
+    const res = await pluginApi.value.post<TransferTaskState>('re0/transfer/async', {
       slug: resource.slug,
       title: selectedMedia.value
         ? `${selectedMedia.value.title} - ${resource.title}`
@@ -293,13 +470,12 @@ async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = fal
       return
     }
 
-    if (res.success && res.data?.status === 'transferred') {
-      resource.already_transferred = true
-      notify('success', res.data.detail || `已转存至 ${res.data.target_dir}`)
-      emit('action')
-      await loadHistory()
+    if (res.success && res.data && res.data.task_id) {
+      latestMemoryTask.value = res.data
+      openTaskTimeline(res.data)
+      await refreshTaskList()
     } else {
-      notify('error', res.message || res.data?.detail || '转存失败')
+      notify('error', res.message || res.data?.message || '提交解锁转存任务失败')
     }
   } catch (err) {
     notify('error', `转存请求异常：${err instanceof Error ? err.message : String(err)}`)
@@ -402,23 +578,20 @@ async function transferSelectedPreviewFiles() {
   }
   transferringShares.value = true
   try {
-    const res = await pluginApi.value.post<BatchShareTransferResponse>('share/transfer', {
+    const res = await pluginApi.value.post<TransferTaskState>('share/transfer/async', {
       url: previewLink.value.normalized_url,
       receive_code: previewLink.value.receive_code || shareManualCode.value.trim(),
       file_ids: selectedFileIds.value,
       target_dir: shareTargetDir.value || undefined,
       auto_organize: shareAutoOrganize.value,
     })
-    if (res.data) {
-      batchTransferResult.value = res.data
-    }
-    if (res.success) {
+    if (res.success && res.data && res.data.task_id) {
       previewDialog.value = false
-      notify('success', res.message || '已转存选中的 115 文件')
-      emit('action')
-      await loadHistory()
+      latestMemoryTask.value = res.data
+      openTaskTimeline(res.data)
+      await refreshTaskList()
     } else {
-      notify('error', res.message || '选文件转存失败')
+      notify('error', res.message || '提交选文件转存任务失败')
     }
   } catch (err) {
     notify('error', `选文件转存异常：${err instanceof Error ? err.message : String(err)}`)
@@ -450,17 +623,13 @@ async function runBatchShareTransfer() {
             target_dir: shareTargetDir.value || undefined,
             auto_organize: shareAutoOrganize.value,
           }
-    const res = await pluginApi.value.post<BatchShareTransferResponse>('share/transfer', payload)
-    if (res.data) {
-      batchTransferResult.value = res.data
-    }
-    if (res.success) {
-      notify('success', res.message || '批量转存完成')
-      emit('action')
-      await loadHistory()
+    const res = await pluginApi.value.post<TransferTaskState>('share/transfer/async', payload)
+    if (res.success && res.data && res.data.task_id) {
+      latestMemoryTask.value = res.data
+      openTaskTimeline(res.data)
+      await refreshTaskList()
     } else {
-      notify('warning', res.message || '部分或全部链接转存失败')
-      await loadHistory()
+      notify('warning', res.message || '提交转存任务失败')
     }
   } catch (err) {
     notify('error', `批量转存异常：${err instanceof Error ? err.message : String(err)}`)
@@ -539,8 +708,17 @@ function enterFolder(node: ShareFileNode) {
 }
 
 onMounted(async () => {
-  await loadStatus()
-  await loadHistory()
+  await Promise.all([loadStatus(), loadHistory(), refreshTaskList()])
+  if (
+    latestMemoryTask.value &&
+    (latestMemoryTask.value.status === 'queued' || latestMemoryTask.value.status === 'running')
+  ) {
+    startTaskPolling(latestMemoryTask.value.task_id)
+  }
+})
+
+onUnmounted(() => {
+  stopTaskPolling()
 })
 </script>
 
@@ -573,6 +751,23 @@ onMounted(async () => {
               variant="tonal"
             >
               自动订阅已开启（上限 {{ statusData.auto_max_points }} 积分）
+            </v-chip>
+            <v-chip
+              v-if="headerTaskChip"
+              size="small"
+              :color="headerTaskChip.color"
+              variant="flat"
+              class="re0-clickable-chip"
+              @click="openLatestTaskDialog"
+            >
+              <v-progress-circular
+                v-if="headerTaskChip.active"
+                indeterminate
+                size="11"
+                width="2"
+                class="re0-inline-spinner"
+              />
+              {{ headerTaskChip.label }}（点此查看时间轴）
             </v-chip>
           </div>
         </div>
@@ -1085,11 +1280,12 @@ onMounted(async () => {
                   <th>积分</th>
                   <th>状态</th>
                   <th>结果</th>
+                  <th class="re0-col-right">步骤</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="historyItems.length === 0">
-                  <td colspan="7" class="re0-empty-hint">暂无转存历史记录</td>
+                  <td colspan="8" class="re0-empty-hint">暂无转存历史记录</td>
                 </tr>
                 <tr v-for="rec in historyItems" :key="rec.id">
                   <td>{{ rec.created_at }}</td>
@@ -1109,6 +1305,19 @@ onMounted(async () => {
                     </v-chip>
                   </td>
                   <td>{{ rec.message }}</td>
+                  <td class="re0-col-right">
+                    <v-btn
+                      v-if="rec.steps && rec.steps.length > 0"
+                      size="x-small"
+                      variant="tonal"
+                      color="primary"
+                      prepend-icon="mdi-timeline-text-outline"
+                      @click="openHistoryTimeline(rec)"
+                    >
+                      时间轴
+                    </v-btn>
+                    <span v-else class="re0-muted-dash">-</span>
+                  </td>
                 </tr>
               </tbody>
             </v-table>
@@ -1199,6 +1408,14 @@ onMounted(async () => {
         </v-card-actions>
       </v-card>
     </v-dialog>
+
+    <!-- 实时执行步骤时间轴与历史步骤回看弹窗 -->
+    <TimelineDialog
+      v-model="timelineDialog"
+      :task="activeTask"
+      :retrying="retryingTask"
+      @retry="handleRetryTask"
+    />
 
     <!-- 付费积分资源兜底二次确认弹窗 -->
     <v-dialog v-model="paidConfirmDialog" max-width="460">
@@ -1440,5 +1657,17 @@ onMounted(async () => {
   font-size: 13px;
   opacity: 0.8;
   padding-left: 8px;
+}
+
+.re0-clickable-chip {
+  cursor: pointer;
+}
+
+.re0-inline-spinner {
+  margin-right: 4px;
+}
+
+.re0-muted-dash {
+  opacity: 0.5;
 }
 </style>

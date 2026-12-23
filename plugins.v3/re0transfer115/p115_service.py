@@ -551,10 +551,21 @@ class P115TransferService:
         target_dir: Optional[str] = None,
         category: Optional[str] = None,
         auto_organize: Optional[bool] = None,
+        on_progress: Optional[Callable[[str, str, str], None]] = None,
     ) -> SingleShareTransferResult:
-        """执行单条 115 分享链接的整包或勾选子文件转存。"""
+        """执行单条 115 分享链接的整包或勾选子文件转存。
+
+        `on_progress(stage, state, detail)` 可选回调：
+        - `stage`: `"resolve_folder" | "share_snap" | "share_receive" | "mp_organize"`
+        - `state`: `"start" | "update" | "done" | "skip" | "fail"`
+        """
+        def _emit(stage: str, state: str, detail: str) -> None:
+            if on_progress is not None:
+                on_progress(stage, state, detail)
+
         parsed = parse_single_share_link(url, receive_code=receive_code)
         if not parsed:
+            _emit("resolve_folder", "fail", "无效的 115 分享链接")
             return SingleShareTransferResult(
                 success=False,
                 error_code="invalid_share_url",
@@ -569,12 +580,17 @@ class P115TransferService:
             self._config.auto_organize if auto_organize is None else bool(auto_organize)
         )
 
+        current_stage = "resolve_folder"
         try:
+            _emit("resolve_folder", "start", f"解析 115 凭据并定位目录 {resolved_dir}")
             handle = self.resolve_handle()
+            source_label = SOURCE_LABELS.get(handle.source, handle.source)
+            _emit("resolve_folder", "update", f"{source_label}，正在获取/创建目录 {resolved_dir}")
             target_cid = self.ensure_target_folder(handle, resolved_dir)
+            _emit("resolve_folder", "done", f"{source_label} · 目录 {resolved_dir} (cid={target_cid})")
 
+            current_stage = "share_snap"
             selected = [str(fid).strip() for fid in (file_ids or []) if str(fid).strip()]
-            # 保序去重
             dedup_ids: List[str] = []
             seen_ids: set[str] = set()
             for fid in selected:
@@ -583,24 +599,29 @@ class P115TransferService:
                     dedup_ids.append(fid)
 
             if not dedup_ids:
+                _emit("share_snap", "start", f"读取分享 {parsed.share_code} 的根目录文件快照")
                 dedup_ids = self._collect_root_file_ids(
                     handle,
                     parsed.share_code,
                     parsed.receive_code,
                 )
+                if not dedup_ids:
+                    _emit("share_snap", "fail", "该 115 分享链接中没有可转存的文件")
+                    return SingleShareTransferResult(
+                        success=False,
+                        share_code=parsed.share_code,
+                        normalized_url=parsed.normalized_url,
+                        target_dir=resolved_dir,
+                        target_cid=target_cid,
+                        error_code="empty_share",
+                        message="该 115 分享链接中没有可转存的文件",
+                    )
+                _emit("share_snap", "done", f"已读取分享快照，共 {len(dedup_ids)} 个顶层条目")
+            else:
+                _emit("share_snap", "skip", f"已手动勾选 {len(dedup_ids)} 个指定条目，跳过全量快照读取")
 
-            if not dedup_ids:
-                return SingleShareTransferResult(
-                    success=False,
-                    share_code=parsed.share_code,
-                    normalized_url=parsed.normalized_url,
-                    target_dir=resolved_dir,
-                    target_cid=target_cid,
-                    error_code="empty_share",
-                    message="该 115 分享链接中没有可转存的文件",
-                )
-
-            # 分批调用 share_receive 避免超长参数触发接口限制
+            current_stage = "share_receive"
+            _emit("share_receive", "start", f"正在转存 {len(dedup_ids)} 个条目至 {resolved_dir}")
             for start in range(0, len(dedup_ids), _SHARE_RECEIVE_BATCH_SIZE):
                 batch = dedup_ids[start : start + _SHARE_RECEIVE_BATCH_SIZE]
                 payload = {
@@ -613,6 +634,7 @@ class P115TransferService:
                 resp = self._throttled(lambda p=payload: handle.client.share_receive(p))
                 if not isinstance(resp, dict) or not resp.get("state"):
                     code, msg = classify_115_error(resp)
+                    _emit("share_receive", "fail", msg)
                     return SingleShareTransferResult(
                         success=False,
                         share_code=parsed.share_code,
@@ -623,8 +645,20 @@ class P115TransferService:
                         error_code=code,
                         message=msg,
                     )
+            _emit("share_receive", "done", f"已成功转存 {len(dedup_ids)} 个条目至 {resolved_dir}")
 
-            organized = self._maybe_trigger_organize(handle, resolved_dir, should_organize)
+            current_stage = "mp_organize"
+            if should_organize:
+                _emit("mp_organize", "start", f"正在触发 MoviePilot 媒体整理（{handle.disk_name}:{resolved_dir}）")
+                organized = self._maybe_trigger_organize(handle, resolved_dir, True)
+                if organized:
+                    _emit("mp_organize", "done", "已触发 MoviePilot 媒体整理任务")
+                else:
+                    _emit("mp_organize", "done", "转存已完成；MP 整理未能立即触发（可由监控接管）")
+            else:
+                organized = False
+                _emit("mp_organize", "skip", "未开启自动整理，交由现有 MP / P115StrmHelper 监控接管")
+
             return SingleShareTransferResult(
                 success=True,
                 share_code=parsed.share_code,
@@ -636,6 +670,7 @@ class P115TransferService:
                 organized=organized,
             )
         except P115ServiceError as exc:
+            _emit(current_stage, "fail", str(exc))
             return SingleShareTransferResult(
                 success=False,
                 share_code=parsed.share_code,
@@ -645,13 +680,15 @@ class P115TransferService:
                 message=str(exc),
             )
         except Exception as exc:
+            msg = f"转存过程异常：{type(exc).__name__}"
+            _emit(current_stage, "fail", msg)
             return SingleShareTransferResult(
                 success=False,
                 share_code=parsed.share_code,
                 normalized_url=parsed.normalized_url,
                 target_dir=resolved_dir,
                 error_code="unexpected_error",
-                message=f"转存过程异常：{type(exc).__name__}",
+                message=msg,
             )
 
     def probe_connection(self) -> Dict[str, Any]:

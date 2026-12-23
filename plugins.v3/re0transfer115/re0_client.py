@@ -824,18 +824,33 @@ class Re0WebClient:
 
         return []
 
-    def unlock_resource(self, slug: str) -> Re0UnlockOutcome:
+    def unlock_resource(
+        self,
+        slug: str,
+        *,
+        on_progress: Optional[Callable[[str, str, str], None]] = None,
+    ) -> Re0UnlockOutcome:
         """获取或解锁 re0.me 的 115 资源分享链接。
 
         先走纯 HTTP 检查是否已解锁或直接跳转 115；若需交互式点击“确认解锁”且已启用
         MoviePilot V3 `app.sdk.browser`，则使用宿主受控浏览器上下文完成确认。
+
+        `on_progress(stage, state, detail)` 可选回调：
+        - `stage`: `"fetch_resource"` 或 `"browser_unlock"`
+        - `state`: `"start" | "update" | "done" | "skip" | "fail"`
         """
+        def _emit(stage: str, state: str, detail: str) -> None:
+            if on_progress is not None:
+                on_progress(stage, state, detail)
+
         clean_slug = (slug or "").strip()
         if not _SLUG_PATTERN.fullmatch(clean_slug):
+            _emit("fetch_resource", "fail", "无效的 re0.me 资源 slug")
             raise Re0Error("无效的 re0.me 资源 slug")
 
         self._ensure_ready(require_cookie=True)
         resource_url = f"{self._config.normalized_base_url()}/resource/115/{clean_slug}"
+        _emit("fetch_resource", "start", f"请求 re0.me 资源页 /resource/115/{clean_slug}")
 
         # 步骤 1：不自动跟随跨站跳转，直接捕获可能已存在的 302 -> 115 分享链接
         try:
@@ -848,25 +863,35 @@ class Re0WebClient:
             if status in (301, 302, 303, 307, 308) and location:
                 direct = parse_single_share_link(location)
                 if direct:
+                    _emit("fetch_resource", "done", f"资源已解锁（HTTP 跳转命中 {direct.share_code}）")
+                    _emit("browser_unlock", "skip", "资源已直接返回 115 链接，跳过浏览器解锁")
                     return Re0UnlockOutcome(
                         share_url=direct.normalized_url,
                         already_owned=True,
                         receive_code=direct.receive_code,
                     )
                 if "/login" in location.lower():
+                    _emit("fetch_resource", "fail", "登录态已失效（跳转登录页）")
                     raise Re0AuthError("re0.me 登录态已失效，无法解锁资源，请更新 Cookie")
             detect_challenge_or_auth_error(status, headers, body, final_url)
         except Re0ChallengeError as exc:
             self._trip_circuit(str(exc))
+            _emit("fetch_resource", "fail", str(exc))
+            raise
+        except Re0Error as exc:
+            _emit("fetch_resource", "fail", str(exc))
             raise
 
         # 步骤 2：完整跟随同站页面及 NEXT_REDIRECT（/resource/115/{slug} -> /resource/{slug}），检查是否已露出 115 链接
         try:
+            _emit("fetch_resource", "update", "跟进 Next.js 软跳转并检查页面是否已包含 115 链接")
             _status2, _headers2, body2, final_url2, _chunks2 = (
                 self._http_get_with_next_redirects(resource_url, rsc=False)
             )
             direct_final = parse_single_share_link(final_url2)
             if direct_final:
+                _emit("fetch_resource", "done", f"资源已解锁（软跳转命中 {direct_final.share_code}）")
+                _emit("browser_unlock", "skip", "资源已直接返回 115 链接，跳过浏览器解锁")
                 return Re0UnlockOutcome(
                     share_url=direct_final.normalized_url,
                     already_owned=True,
@@ -874,24 +899,32 @@ class Re0WebClient:
                 )
         except Re0ChallengeError as exc:
             self._trip_circuit(str(exc))
+            _emit("fetch_resource", "fail", str(exc))
+            raise
+        except Re0Error as exc:
+            _emit("fetch_resource", "fail", str(exc))
             raise
 
         links, _ = extract_115_share_links(body2)
         if links:
             first = links[0]
+            _emit("fetch_resource", "done", f"资源已解锁（页面直接提取 {first.share_code}）")
+            _emit("browser_unlock", "skip", "资源已拥有，跳过浏览器上下文解锁")
             return Re0UnlockOutcome(
                 share_url=first.normalized_url,
                 already_owned=True,
                 receive_code=first.receive_code,
             )
 
+        _emit("fetch_resource", "done", f"页面尚未解锁，准备进入解锁页 {urlsplit(final_url2 or resource_url).path}")
+
         # 步骤 3：需点击确认解锁按钮时，按配置走 MP V3 官方 app.sdk.browser
         if not self._config.re0_enable_browser_unlock:
-            raise Re0UnlockUnavailableError(
-                "该资源尚未解锁，纯 HTTP 模式无法提交页面交互解锁；请在设置中开启「启用 MP 浏览器上下文解锁」，或在浏览器解锁后粘贴 115 链接转存"
-            )
+            msg = "该资源尚未解锁，纯 HTTP 模式无法提交页面交互解锁；请在设置中开启「启用 MP 浏览器上下文解锁」，或在浏览器解锁后粘贴 115 链接转存"
+            _emit("browser_unlock", "fail", msg)
+            raise Re0UnlockUnavailableError(msg)
 
-        return self._unlock_via_sdk_browser(final_url2 or resource_url)
+        return self._unlock_via_sdk_browser(final_url2 or resource_url, on_progress=on_progress)
 
     def _parse_cookie_items_for_browser(self) -> List[Dict[str, Any]]:
         """将 Cookie 字符串拆分为 Playwright `add_cookies` 兼容列表（使用 url 兼容 __Host-* Cookie）。"""
@@ -997,19 +1030,32 @@ class Re0WebClient:
             return found_links[0].normalized_url
         return None
 
-    def _unlock_via_sdk_browser(self, resource_url: str) -> Re0UnlockOutcome:
+    def _unlock_via_sdk_browser(
+        self,
+        resource_url: str,
+        *,
+        on_progress: Optional[Callable[[str, str, str], None]] = None,
+    ) -> Re0UnlockOutcome:
         """通过 MoviePilot V3 官方 `app.sdk.browser.browser_context` 注入 Cookie 并点击确认解锁。
 
         严格不执行任何验证码或 Cloudflare 绕过；一旦检测到人机校验或登录跳转立即中止。
         """
+        def _emit(state: str, detail: str) -> None:
+            if on_progress is not None:
+                on_progress("browser_unlock", state, detail)
+
         cookies = self._parse_cookie_items_for_browser()
+        _emit("start", "正在启动 MoviePilot V3 浏览器上下文...")
         try:
             with self._open_sdk_browser_context() as ctx:
                 if cookies and hasattr(ctx, "add_cookies"):
+                    _emit("update", f"正在注入 {len(cookies)} 项 re0.me Cookie...")
                     ctx.add_cookies(cookies)
 
                 page = ctx.pages[0] if getattr(ctx, "pages", None) else ctx.new_page()
+                _emit("update", f"正在打开资源页 {urlsplit(resource_url).path} ...")
                 page.goto(resource_url, wait_until="domcontentloaded", timeout=25000)
+                _emit("update", "页面已加载，等待 React 水合与解锁按钮就绪...")
 
                 confirm_btn = page.get_by_role(
                     "button",
@@ -1033,6 +1079,11 @@ class Re0WebClient:
 
                     if found_url:
                         parsed = parse_single_share_link(found_url)
+                        code_label = parsed.share_code if parsed else "115分享"
+                        _emit(
+                            "done",
+                            f"已提取 115 分享链接（{code_label}{'，原已解锁' if not submitted else '，本次解锁成功'}）",
+                        )
                         return Re0UnlockOutcome(
                             share_url=parsed.normalized_url if parsed else found_url,
                             already_owned=not submitted,
@@ -1080,8 +1131,10 @@ class Re0WebClient:
                             btn_enabled = False
 
                         if btn_visible and btn_enabled:
+                            _emit("update", "已找到解锁按钮，正在点击「确认解锁」...")
                             confirm_btn.click(timeout=10000)
                             submitted = True
+                            _emit("update", "已点击「确认解锁」，正在等待 115 分享链接返回...")
                             deadline = time.monotonic() + 25.0
 
                     page.wait_for_timeout(250)
@@ -1092,12 +1145,15 @@ class Re0WebClient:
                     else "页面未出现「确认解锁」按钮且未发现 115 分享链接，可能登录态不足或需在网页端解锁"
                 )
                 raise Re0UnlockUnavailableError(detail)
-        except Re0Error:
+        except Re0Error as exc:
+            _emit("fail", str(exc))
             raise
         except Exception as exc:
             detail = _redact_secret_text(str(exc), self._config.re0_cookie)
             suffix = f"：{detail}" if detail else ""
-            raise Re0Error(f"浏览器上下文解锁失败：{type(exc).__name__}{suffix}") from exc
+            msg = f"浏览器上下文解锁失败：{type(exc).__name__}{suffix}"
+            _emit("fail", msg)
+            raise Re0Error(msg) from exc
 
     def probe_session(self) -> Dict[str, Any]:
         """只读探测 re0.me 连通性与 Cookie 配置状态（不触发任何解锁）。"""

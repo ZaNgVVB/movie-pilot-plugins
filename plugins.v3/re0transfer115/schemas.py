@@ -234,6 +234,50 @@ class BatchShareTransferResponse(BaseModel):
     results: List[SingleShareTransferResult] = Field(default_factory=list)
 
 
+class TaskStepItem(BaseModel):
+    """转存任务时间轴中的单个执行步骤。"""
+
+    key: str
+    title: str
+    status: Literal["pending", "running", "success", "skipped", "failed"] = "pending"
+    started_at: str = ""
+    finished_at: str = ""
+    duration_ms: Optional[int] = None
+    detail: str = ""
+
+
+class TransferTaskState(BaseModel):
+    """异步转存任务的实时状态与完整时间轴。"""
+
+    task_id: str
+    task_type: Literal["re0_transfer", "share_transfer"]
+    title: str
+    status: Literal["queued", "running", "success", "failed", "confirmation_required"] = "queued"
+    queue_position: int = 0
+    created_at: str = ""
+    started_at: str = ""
+    finished_at: str = ""
+    total_duration_ms: Optional[int] = None
+    target_dir: str = ""
+    share_code: str = ""
+    slug: str = ""
+    unlock_points: int = 0
+    requires_confirmation: bool = False
+    organized: bool = False
+    can_retry: bool = False
+    message: str = ""
+    steps: List[TaskStepItem] = Field(default_factory=list)
+    share_results: List["SingleShareTransferResult"] = Field(default_factory=list)
+
+
+class TaskListResponse(BaseModel):
+    """内存中的任务列表与当前活跃计数。"""
+
+    running_count: int = 0
+    queued_count: int = 0
+    items: List[TransferTaskState] = Field(default_factory=list)
+
+
 class TransferHistoryRecord(BaseModel):
     """转存历史与订阅命中审计记录（不含任何 Cookie / 提取码明文）。"""
 
@@ -250,6 +294,9 @@ class TransferHistoryRecord(BaseModel):
     status: Literal["success", "failed", "skipped"] = "success"
     message: str = ""
     organized: bool = False
+    task_id: str = ""
+    total_duration_ms: Optional[int] = None
+    steps: List[TaskStepItem] = Field(default_factory=list)
 
 
 class HistoryListResponse(BaseModel):
