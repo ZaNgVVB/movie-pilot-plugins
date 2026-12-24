@@ -72,6 +72,7 @@ export interface Re0SearchResponse {
   search_type: string
   items: Re0MediaItem[]
   used_mp_fallback: boolean
+  prefer_image_proxy?: boolean
   warning: string
 }
 
@@ -79,6 +80,8 @@ export interface Re0ResourceListResponse {
   media_type: 'movie' | 'tv'
   tmdb_id: string
   resources: Re0ResourceItem[]
+  media?: Re0MediaItem | null
+  prefer_image_proxy?: boolean
   warning: string
 }
 

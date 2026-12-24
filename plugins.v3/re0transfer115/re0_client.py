@@ -16,7 +16,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 try:
     import httpx2 as _httpx
@@ -400,7 +400,83 @@ def parse_resources_from_rsc_chunks(chunks: List[str]) -> Optional[List[Re0Resou
     return parse_resources_from_json({"data": collected})
 
 
-def _normalize_media_item(obj: Dict[str, Any]) -> Optional[Re0MediaItem]:
+_DEFAULT_TMDB_IMAGE_DOMAIN = "image.tmdb.org"
+_TMDB_IMAGE_HOSTS = frozenset({"image.tmdb.org", "images.tmdb.org"})
+
+
+def _clean_image_domain(raw_domain: Any) -> str:
+    """规范化 TMDB 图片域名配置，去除协议头与末尾斜杠。"""
+    text = str(raw_domain or "").strip()
+    if not text:
+        return _DEFAULT_TMDB_IMAGE_DOMAIN
+    if "://" in text:
+        parsed = urlsplit(text)
+        host = (parsed.netloc or "").strip().rstrip("/")
+        return host or _DEFAULT_TMDB_IMAGE_DOMAIN
+    return text.strip("/").split("/", 1)[0] or _DEFAULT_TMDB_IMAGE_DOMAIN
+
+
+def resolve_mp_image_settings() -> Tuple[str, bool]:
+    """读取 MoviePilot 宿主 `TMDB_IMAGE_DOMAIN` 与 `GLOBAL_IMAGE_CACHE` 设置。"""
+    domain = _DEFAULT_TMDB_IMAGE_DOMAIN
+    global_cache = False
+    for module_name in ("app.sdk.config", "app.core.config"):
+        try:
+            mod = __import__(module_name, fromlist=["settings"])
+            mp_settings = getattr(mod, "settings", None)
+            if mp_settings is None:
+                continue
+            raw_domain = getattr(mp_settings, "TMDB_IMAGE_DOMAIN", None)
+            if raw_domain:
+                domain = _clean_image_domain(raw_domain)
+            raw_cache = getattr(mp_settings, "GLOBAL_IMAGE_CACHE", None)
+            if raw_cache is not None:
+                global_cache = bool(raw_cache)
+            if raw_domain is not None or raw_cache is not None:
+                break
+        except Exception:
+            continue
+    return domain, global_cache
+
+
+def normalize_poster_url(
+    poster: Any,
+    *,
+    tmdb_image_domain: Optional[str] = None,
+    size: str = "w342",
+) -> str:
+    """规范化影片海报 URL，适配 MoviePilot 宿主 `TMDB_IMAGE_DOMAIN`。"""
+    raw = str(poster or "").strip()
+    if not raw:
+        return ""
+    domain = (
+        _clean_image_domain(tmdb_image_domain)
+        if tmdb_image_domain is not None
+        else resolve_mp_image_settings()[0]
+    )
+    if raw.startswith("//"):
+        raw = f"https:{raw}"
+    if raw.startswith("/t/p/"):
+        return f"https://{domain}{raw}"
+    if raw.startswith("/"):
+        return f"https://{domain}/t/p/{size}{raw}"
+
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+
+    if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+        if parsed.hostname.lower() in _TMDB_IMAGE_HOSTS:
+            return urlunsplit(("https", domain, parsed.path, parsed.query, ""))
+    return raw
+
+
+def _normalize_media_item(
+    obj: Dict[str, Any],
+    *,
+    tmdb_image_domain: Optional[str] = None,
+) -> Optional[Re0MediaItem]:
     """将搜索结果对象规范化为 `Re0MediaItem`。"""
     raw_id = obj.get("tmdb_id") if obj.get("tmdb_id") is not None else obj.get("id")
     if raw_id is None or not str(raw_id).isdigit():
@@ -423,9 +499,8 @@ def _normalize_media_item(obj: Dict[str, Any]) -> Optional[Re0MediaItem]:
         or ""
     ).strip()
     year = release_date[:4] if len(release_date) >= 4 and release_date[:4].isdigit() else ""
-    poster = str(obj.get("poster_path") or obj.get("poster") or "").strip()
-    if poster.startswith("/"):
-        poster = f"https://image.tmdb.org/t/p/w342{poster}"
+    raw_poster = obj.get("poster_path") or obj.get("poster") or obj.get("cover") or ""
+    poster = normalize_poster_url(raw_poster, tmdb_image_domain=tmdb_image_domain)
     original_title = str(obj.get("original_title") or obj.get("original_name") or "").strip()
     overview = str(obj.get("overview") or "").strip()
 
@@ -442,12 +517,113 @@ def _normalize_media_item(obj: Dict[str, Any]) -> Optional[Re0MediaItem]:
     )
 
 
-def parse_search_media_from_rsc_chunks(chunks: List[str]) -> List[Re0MediaItem]:
+def _media_richness_score(item: Re0MediaItem) -> Tuple[int, int, int, int]:
+    """评估同一 TMDB 条目多候选对象的信息完整度，优先保留带海报与简介的主对象。"""
+    return (
+        1 if item.poster else 0,
+        1 if item.overview else 0,
+        1 if item.original_title else 0,
+        1 if item.year else 0,
+    )
+
+
+def parse_detail_media_from_rsc_chunks(
+    chunks: List[str],
+    *,
+    media_type: str,
+    tmdb_id: str | int,
+    tmdb_image_domain: Optional[str] = None,
+) -> Optional[Re0MediaItem]:
+    """从 re0.me 作品详情页 RSC 分片中零额外请求提取目标 TMDB 影视元数据（海报/片名/简介）。
+
+    仅匹配 `tmdb_id` 精确一致的对象，避免误命中页面导航/榜单中的其他影视条目。
+    """
+    records = _parse_rsc_records(chunks)
+    if not records:
+        return None
+
+    target_tid = str(tmdb_id or "").strip()
+    target_type = str(media_type or "").strip().lower()
+    if not target_tid.isdigit() or target_type not in ("movie", "tv"):
+        return None
+
+    domain = (
+        _clean_image_domain(tmdb_image_domain)
+        if tmdb_image_domain is not None
+        else resolve_mp_image_settings()[0]
+    )
+    unresolved = object()
+    best: Optional[Re0MediaItem] = None
+
+    for record in records.values():
+        stack: List[Any] = [record]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, list):
+                stack.extend(reversed(current))
+            elif isinstance(current, dict):
+                raw_tmdb = current.get("tmdb_id")
+                resolved_tmdb = _resolve_rsc_ref(raw_tmdb, records, unresolved)
+                if resolved_tmdb is not unresolved and str(resolved_tmdb or "").strip() == target_tid:
+                    if "title" in current or "name" in current:
+                        resolved = {
+                            k: _resolve_rsc_ref(v, records, unresolved)
+                            for k, v in current.items()
+                        }
+                        # 仅忽略未解析的子字段，允许主对象其他非必要字段为占位引用
+                        cleaned = {k: v for k, v in resolved.items() if v is not unresolved}
+                        item = _normalize_media_item(cleaned, tmdb_image_domain=domain)
+                        if item and item.tmdb_id == target_tid:
+                            raw_item_type = str(cleaned.get("media_type") or cleaned.get("type") or "").strip().lower()
+                            if raw_item_type in ("movie", "film", "电影") and target_type != "movie":
+                                pass
+                            elif raw_item_type in ("tv", "series", "电视剧", "剧集") and target_type != "tv":
+                                pass
+                            else:
+                                item.media_type = target_type  # type: ignore[assignment]
+                                if best is None:
+                                    best = item
+                                else:
+                                    if _media_richness_score(item) > _media_richness_score(best):
+                                        merged = item.model_copy()
+                                        if not merged.poster and best.poster:
+                                            merged.poster = best.poster
+                                        if not merged.overview and best.overview:
+                                            merged.overview = best.overview
+                                        if not merged.original_title and best.original_title:
+                                            merged.original_title = best.original_title
+                                        if not merged.year and best.year:
+                                            merged.year = best.year
+                                        best = merged
+                                    else:
+                                        if not best.poster and item.poster:
+                                            best.poster = item.poster
+                                        if not best.overview and item.overview:
+                                            best.overview = item.overview
+                                        if not best.original_title and item.original_title:
+                                            best.original_title = item.original_title
+                                        if not best.year and item.year:
+                                            best.year = item.year
+                stack.extend(reversed(list(current.values())))
+
+    return best
+
+
+def parse_search_media_from_rsc_chunks(
+    chunks: List[str],
+    *,
+    tmdb_image_domain: Optional[str] = None,
+) -> List[Re0MediaItem]:
     """从 re0.me 搜索页 RSC 分片中提取影视条目列表。"""
     records = _parse_rsc_records(chunks)
     if not records:
         return []
 
+    domain = (
+        _clean_image_domain(tmdb_image_domain)
+        if tmdb_image_domain is not None
+        else resolve_mp_image_settings()[0]
+    )
     unresolved = object()
     found: Dict[Tuple[str, str], Re0MediaItem] = {}
 
@@ -479,7 +655,7 @@ def parse_search_media_from_rsc_chunks(chunks: List[str]) -> List[Re0MediaItem]:
                         for k, v in current.items()
                     }
                     if not any(v is unresolved for v in resolved.values()):
-                        item = _normalize_media_item(resolved)
+                        item = _normalize_media_item(resolved, tmdb_image_domain=domain)
                         if item:
                             found[(item.media_type, item.tmdb_id)] = item
                 stack.extend(reversed(list(current.values())))
@@ -767,12 +943,12 @@ class Re0WebClient:
 
         return []
 
-    def get_resources(
+    def get_resources_with_media(
         self,
         media_type: str,
         tmdb_id: str | int,
-    ) -> List[Re0ResourceItem]:
-        """拉取指定 TMDB 作品在 re0.me 上的全部 115 网盘资源列表（绝不自动解锁）。"""
+    ) -> Tuple[List[Re0ResourceItem], Optional[Re0MediaItem]]:
+        """拉取指定 TMDB 作品的 115 资源列表，并零额外请求提取页面内影视元数据。"""
         mtype = str(media_type or "").strip().lower()
         tid = str(tmdb_id or "").strip()
         if mtype not in ("movie", "tv") or not tid.isdigit():
@@ -790,13 +966,18 @@ class Re0WebClient:
             raise
 
         if status == 404:
-            return []
+            return [], None
         if status >= 400:
             raise Re0Error(f"re0.me 条目页返回异常状态码 HTTP {status}")
 
+        detail_media = parse_detail_media_from_rsc_chunks(
+            chunks,
+            media_type=mtype,
+            tmdb_id=tid,
+        )
         resources = parse_resources_from_rsc_chunks(chunks)
         if resources is not None:
-            return resources
+            return resources, detail_media
 
         # 兼容部分场景需要 RSC: 1 才返回 Flight 资源分片（同样支持软跳转跟进）
         try:
@@ -804,9 +985,15 @@ class Re0WebClient:
                 self._http_get_with_next_redirects(final_url or url, rsc=True)
             )
             if rsc_status == 200 and rsc_body:
+                if detail_media is None:
+                    detail_media = parse_detail_media_from_rsc_chunks(
+                        rsc_chunks,
+                        media_type=mtype,
+                        tmdb_id=tid,
+                    )
                 rsc_resources = parse_resources_from_rsc_chunks(rsc_chunks)
                 if rsc_resources is not None:
-                    return rsc_resources
+                    return rsc_resources, detail_media
         except Re0ChallengeError as exc:
             self._trip_circuit(str(exc))
             raise
@@ -818,11 +1005,20 @@ class Re0WebClient:
         # 检查页面本身是否是纯 JSON（兼容自定义代理/接口返回）
         if "json" in headers.get("content-type", "").lower():
             try:
-                return parse_resources_from_json(json.loads(body))
+                return parse_resources_from_json(json.loads(body)), detail_media
             except ValueError:
                 pass
 
-        return []
+        return [], detail_media
+
+    def get_resources(
+        self,
+        media_type: str,
+        tmdb_id: str | int,
+    ) -> List[Re0ResourceItem]:
+        """拉取指定 TMDB 作品在 re0.me 上的全部 115 网盘资源列表（绝不自动解锁）。"""
+        resources, _ = self.get_resources_with_media(media_type, tmdb_id)
+        return resources
 
     def unlock_resource(
         self,

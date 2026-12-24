@@ -94,6 +94,7 @@ class Re0SearchResponse(BaseModel):
     search_type: str = "multi"
     items: List[Re0MediaItem] = Field(default_factory=list)
     used_mp_fallback: bool = False
+    prefer_image_proxy: bool = False
     warning: str = ""
 
 
@@ -103,6 +104,8 @@ class Re0ResourceListResponse(BaseModel):
     media_type: Literal["movie", "tv"]
     tmdb_id: str
     resources: List[Re0ResourceItem] = Field(default_factory=list)
+    media: Optional[Re0MediaItem] = None
+    prefer_image_proxy: bool = False
     warning: str = ""
 
 

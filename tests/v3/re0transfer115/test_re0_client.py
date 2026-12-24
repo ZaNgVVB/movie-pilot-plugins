@@ -13,6 +13,8 @@ from app.plugins.re0transfer115.re0_client import (
     Re0ChallengeError,
     Re0WebClient,
     extract_next_f_chunks_from_html,
+    normalize_poster_url,
+    parse_detail_media_from_rsc_chunks,
     parse_direct_tmdb_query,
     parse_resources_from_rsc_chunks,
     parse_search_media_from_rsc_chunks,
@@ -21,6 +23,7 @@ from tests.v3.re0transfer115.fixtures.re0_rsc_samples import (
     CLOUDFLARE_CHALLENGE_HTML,
     LOCKED_RESOURCE_HTML,
     UNLOCKED_RESOURCE_HTML,
+    build_detail_html_with_media_and_resources,
     build_detail_html_with_resources,
     build_next_redirect_html,
     build_search_html_with_media,
@@ -258,3 +261,61 @@ def test_unlock_follows_resource_next_redirect_to_short_slug_path() -> None:
     assert outcome.already_owned is True
     assert outcome.share_url == "https://115cdn.com/s/sw3testunlocked1?password=abcd"
     assert "https://re0.me/resource/free115slug01" in calls
+
+
+def test_normalize_poster_url_respects_custom_tmdb_domain() -> None:
+    assert (
+        normalize_poster_url("/dune2.jpg", tmdb_image_domain="img.mirror.example")
+        == "https://img.mirror.example/t/p/w342/dune2.jpg"
+    )
+    assert (
+        normalize_poster_url(
+            "https://image.tmdb.org/t/p/w500/abc.jpg",
+            tmdb_image_domain="https://cdn.tmdb.local/",
+        )
+        == "https://cdn.tmdb.local/t/p/w500/abc.jpg"
+    )
+    assert (
+        normalize_poster_url(
+            "https://images.tmdb.org/t/p/original/xyz.jpg?v=1",
+            tmdb_image_domain="cdn.tmdb.local",
+        )
+        == "https://cdn.tmdb.local/t/p/original/xyz.jpg?v=1"
+    )
+    assert (
+        normalize_poster_url(
+            "https://img.other-cdn.com/cover.webp",
+            tmdb_image_domain="cdn.tmdb.local",
+        )
+        == "https://img.other-cdn.com/cover.webp"
+    )
+    assert normalize_poster_url("", tmdb_image_domain="cdn.tmdb.local") == ""
+
+
+def test_parse_detail_media_and_get_resources_with_media_zero_extra_requests() -> None:
+    html = build_detail_html_with_media_and_resources()
+    chunks = extract_next_f_chunks_from_html(html)
+    media = parse_detail_media_from_rsc_chunks(
+        chunks,
+        media_type="movie",
+        tmdb_id="438631",
+        tmdb_image_domain="tmdb-img.test",
+    )
+    assert media is not None
+    assert media.tmdb_id == "438631"
+    assert media.title == "沙丘"
+    assert media.original_title == "Dune"
+    assert media.year == "2021"
+    assert media.poster == "https://tmdb-img.test/t/p/w342/d5NXSklXo0qyIYkgV94XAgMIckC.jpg"
+    assert "厄拉科斯" in media.overview
+
+    calls: List[str] = []
+    responses = [_FakeResp(status_code=200, text=html, url="https://re0.me/movie/dune")]
+    cfg = Re0TransferConfig(re0_cookie="token=ok")
+    client = Re0WebClient(cfg, http_client_factory=lambda: _FakeHttpClient(responses, calls))
+    resources, detail_media = client.get_resources_with_media("movie", 438631)
+    assert len(calls) == 1
+    assert len(resources) == 1
+    assert detail_media is not None
+    assert detail_media.title == "沙丘"
+    assert detail_media.poster.endswith("/d5NXSklXo0qyIYkgV94XAgMIckC.jpg")

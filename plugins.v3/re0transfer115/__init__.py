@@ -32,6 +32,8 @@ from .re0_client import (
     Re0ChallengeError,
     Re0Error,
     Re0WebClient,
+    normalize_poster_url,
+    resolve_mp_image_settings,
 )
 from .schemas import (
     BatchShareTransferResponse,
@@ -82,7 +84,7 @@ class Re0Transfer115(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "ZaNgVVB"
     author_url = "https://github.com/ZaNgVVB"
     plugin_config_prefix = "re0transfer115_"
@@ -530,6 +532,70 @@ class Re0Transfer115(_PluginBase):
                 self.save_data(_DEDUP_KEY, dedup)
         return record
 
+    @staticmethod
+    def _extract_mp_media_poster(media: Any, tmdb_image_domain: str) -> str:
+        """从 MoviePilot MediaInfo 对象提取并规范化海报链接。"""
+        raw_poster = ""
+        get_poster_fn = getattr(media, "get_poster_image", None)
+        if callable(get_poster_fn):
+            try:
+                raw_poster = str(get_poster_fn() or "").strip()
+            except Exception:
+                raw_poster = ""
+        if not raw_poster:
+            raw_poster = str(getattr(media, "poster_path", "") or "").strip()
+        return normalize_poster_url(raw_poster, tmdb_image_domain=tmdb_image_domain)
+
+    def _enrich_direct_tmdb_item(
+        self,
+        item: Re0MediaItem,
+        *,
+        tmdb_image_domain: str,
+    ) -> Re0MediaItem:
+        """对直查 TMDB ID 构造的条目调用 MP MediaChain 静默补全片名、封面与简介。"""
+        if not item.tmdb_id.isdigit():
+            return item
+        try:
+            from app.chain.media import MediaChain
+            from app.schemas import types as mp_types
+
+            media_type_enum = getattr(mp_types, "MediaType", None)
+            mtype_arg = None
+            if media_type_enum is not None:
+                mtype_arg = (
+                    getattr(media_type_enum, "TV", None)
+                    if item.media_type == "tv"
+                    else getattr(media_type_enum, "MOVIE", None)
+                )
+            media = MediaChain().recognize_media(
+                mtype=mtype_arg,
+                tmdbid=int(item.tmdb_id),
+                cache=True,
+            )
+        except Exception:
+            return item
+
+        if not media:
+            return item
+
+        enriched = item.model_copy()
+        title = str(getattr(media, "title", "") or "").strip()
+        if title:
+            enriched.title = title
+        original_title = str(getattr(media, "original_title", "") or "").strip()
+        if original_title:
+            enriched.original_title = original_title
+        year = str(getattr(media, "year", "") or "").strip()
+        if year:
+            enriched.year = year[:4] if len(year) >= 4 else year
+        poster = self._extract_mp_media_poster(media, tmdb_image_domain)
+        if poster:
+            enriched.poster = poster
+        overview = str(getattr(media, "overview", "") or "").strip()
+        if overview:
+            enriched.overview = overview
+        return enriched
+
     def _search_via_mp_mediachain(self, query: str, search_type: str) -> List[Re0MediaItem]:
         """当 re0.me 搜索页未内联结果时，借助 MP 宿主 MediaChain 搜索补全 TMDB 列表。"""
         try:
@@ -539,6 +605,7 @@ class Re0Transfer115(_PluginBase):
         except Exception:
             return []
 
+        tmdb_image_domain, _ = resolve_mp_image_settings()
         items: List[Re0MediaItem] = []
         seen: set[Tuple[str, str]] = set()
         for media in medias or []:
@@ -563,7 +630,7 @@ class Re0Transfer115(_PluginBase):
                     title=str(getattr(media, "title", "") or f"TMDB #{tmdb_id}"),
                     original_title=str(getattr(media, "original_title", "") or ""),
                     year=str(getattr(media, "year", "") or ""),
-                    poster=str(getattr(media, "poster_path", "") or ""),
+                    poster=self._extract_mp_media_poster(media, tmdb_image_domain),
                     overview=str(getattr(media, "overview", "") or ""),
                     source_hint="moviepilot_tmdb",
                 )
@@ -641,12 +708,18 @@ class Re0Transfer115(_PluginBase):
         page: int = 1,
     ) -> mp_schemas.Response[Re0SearchResponse]:
         """搜索 re0.me 影视条目；未命中返回 success=True + 空列表。"""
+        tmdb_image_domain, prefer_image_proxy = resolve_mp_image_settings()
         keyword = (query or "").strip()
         if not keyword:
             return mp_schemas.Response(
                 success=True,
                 message="",
-                data=Re0SearchResponse(query="", search_type=search_type, items=[]),
+                data=Re0SearchResponse(
+                    query="",
+                    search_type=search_type,
+                    items=[],
+                    prefer_image_proxy=prefer_image_proxy,
+                ),
             )
 
         re0_client, _, _ = self._ensure_services()
@@ -669,14 +742,34 @@ class Re0Transfer115(_PluginBase):
                 if not warning:
                     warning = "已通过 MoviePilot TMDB 检索影视条目，点击条目即可拉取 re0.me 上的 115 资源列表"
 
+        normalized_items: List[Re0MediaItem] = []
+        for item in items:
+            current = item
+            if current.source_hint == "tmdb_id" and not current.poster:
+                current = self._enrich_direct_tmdb_item(
+                    current,
+                    tmdb_image_domain=tmdb_image_domain,
+                )
+            elif current.poster:
+                current = current.model_copy(
+                    update={
+                        "poster": normalize_poster_url(
+                            current.poster,
+                            tmdb_image_domain=tmdb_image_domain,
+                        )
+                    }
+                )
+            normalized_items.append(current)
+
         return mp_schemas.Response(
             success=True,
             message="",
             data=Re0SearchResponse(
                 query=keyword,
                 search_type=search_type,
-                items=items,
+                items=normalized_items,
                 used_mp_fallback=used_mp_fallback,
+                prefer_image_proxy=prefer_image_proxy,
                 warning=warning,
             ),
         )
@@ -696,14 +789,26 @@ class Re0Transfer115(_PluginBase):
                 data=None,
             )
 
+        tmdb_image_domain, prefer_image_proxy = resolve_mp_image_settings()
         re0_client, _, _ = self._ensure_services()
+        detail_media: Optional[Re0MediaItem] = None
         try:
-            resources = re0_client.get_resources(mtype, tid)
+            resources, detail_media = re0_client.get_resources_with_media(mtype, tid)
         except (Re0ChallengeError, Re0AuthError) as exc:
             self._send_notify(f"{self.plugin_name}：re0.me 会话异常", str(exc))
             return mp_schemas.Response(success=False, message=str(exc), data=None)
         except Re0Error as exc:
             return mp_schemas.Response(success=False, message=str(exc), data=None)
+
+        if detail_media is not None and detail_media.poster:
+            detail_media = detail_media.model_copy(
+                update={
+                    "poster": normalize_poster_url(
+                        detail_media.poster,
+                        tmdb_image_domain=tmdb_image_domain,
+                    )
+                }
+            )
 
         with self._data_lock:
             dedup = self._load_dedup_raw()
@@ -717,6 +822,8 @@ class Re0Transfer115(_PluginBase):
                 media_type=mtype,  # type: ignore[arg-type]
                 tmdb_id=tid,
                 resources=resources,
+                media=detail_media,
+                prefer_image_proxy=prefer_image_proxy,
             ),
         )
 

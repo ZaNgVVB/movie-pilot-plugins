@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from typing import Any, Dict
+import sys
+import types
 
 from app.sdk import scheduler as scheduler_sdk
 from app.plugins.re0transfer115 import Re0Transfer115
 from app.plugins.re0transfer115.re0_client import Re0UnlockOutcome
 from app.plugins.re0transfer115.schemas import (
     ClearHistoryRequest,
+    Re0MediaItem,
+    Re0ResourceItem,
     Re0TransferRequest,
     ShareLinkParseRequest,
     SingleShareTransferResult,
@@ -171,3 +175,78 @@ def test_onlyonce_schedule_and_virtual_clone_isolation() -> None:
     assert parse_resp.success is True
     assert parse_resp.data is not None
     assert parse_resp.data.items == []
+
+
+def test_direct_tmdb_enrichment_and_resources_media_backfill(monkeypatch: Any) -> None:
+    # 模拟 MoviePilot 宿主配置（自定义 TMDB 图片域名 + 开启全局图片缓存）
+    fake_cfg_mod = types.ModuleType("app.sdk.config")
+    fake_cfg_mod.settings = types.SimpleNamespace(  # type: ignore[attr-defined]
+        TMDB_IMAGE_DOMAIN="img.mp-mirror.test",
+        GLOBAL_IMAGE_CACHE=True,
+    )
+    monkeypatch.setitem(sys.modules, "app.sdk.config", fake_cfg_mod)
+
+    # 模拟 MoviePilot MediaChain().recognize_media 返回完整元数据
+    fake_chain_pkg = types.ModuleType("app.chain")
+    fake_chain_pkg.__path__ = []  # type: ignore[attr-defined]
+    fake_media_mod = types.ModuleType("app.chain.media")
+
+    class _FakeMediaInfo:
+        title = "沙丘"
+        original_title = "Dune"
+        year = "2021"
+        poster_path = "https://image.tmdb.org/t/p/w500/dune-poster.jpg"
+        overview = "在遥远的未来，厄崔迪家族奉命掌管香料星球。"
+
+    class _FakeMediaChain:
+        def recognize_media(self, **_kwargs: Any) -> _FakeMediaInfo:
+            return _FakeMediaInfo()
+
+    fake_media_mod.MediaChain = _FakeMediaChain  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "app.chain", fake_chain_pkg)
+    monkeypatch.setitem(sys.modules, "app.chain.media", fake_media_mod)
+
+    plugin = Re0Transfer115()
+    plugin.init_plugin({"enabled": True, "re0_cookie": "token=ok"})
+
+    search_resp = plugin.api_re0_search(query="movie:438631", search_type="multi")
+    assert search_resp.success is True
+    assert search_resp.data is not None
+    assert search_resp.data.prefer_image_proxy is True
+    assert len(search_resp.data.items) == 1
+    item = search_resp.data.items[0]
+    assert item.title == "沙丘"
+    assert item.original_title == "Dune"
+    assert item.year == "2021"
+    assert item.poster == "https://img.mp-mirror.test/t/p/w500/dune-poster.jpg"
+    assert "香料星球" in item.overview
+
+    assert plugin._re0_client is not None
+    plugin._re0_client.get_resources_with_media = lambda _mtype, _tid: (  # type: ignore[method-assign]
+        [
+            Re0ResourceItem(
+                slug="slug-cover-test",
+                href="/resource/115/slug-cover-test",
+                title="沙丘 4K Remux",
+            )
+        ],
+        Re0MediaItem(
+            tmdb_id="438631",
+            media_type="movie",
+            title="沙丘",
+            original_title="Dune",
+            year="2021",
+            poster="https://image.tmdb.org/t/p/w342/from-detail.jpg",
+            overview="详情页简介回填",
+        ),
+    )
+
+    res_resp = plugin.api_re0_resources(media_type="movie", tmdb_id="438631")
+    assert res_resp.success is True
+    assert res_resp.data is not None
+    assert res_resp.data.prefer_image_proxy is True
+    assert res_resp.data.media is not None
+    assert res_resp.data.media.poster == "https://img.mp-mirror.test/t/p/w342/from-detail.jpg"
+    assert res_resp.data.media.overview == "详情页简介回填"
+    assert len(res_resp.data.resources) == 1
+    plugin.stop_service()

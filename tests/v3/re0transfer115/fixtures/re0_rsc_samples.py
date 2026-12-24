@@ -34,6 +34,32 @@ def build_detail_html_with_resources() -> str:
     return f"<!doctype html><html><body><script>self.__next_f.push({payload})</script></body></html>"
 
 
+def build_detail_html_with_media_and_resources() -> str:
+    """构造同时包含无关榜单条目、目标影片元数据（含未解析子引用）与 groupData 的详情页 HTML。"""
+    rsc_lines = [
+        (
+            '10:{"trendingList":[{"tmdb_id":"999999","type":"movie","title":"无关热门电影",'
+            '"poster_path":"/unrelated.jpg","overview":"不应误命中"}]}'
+        ),
+        (
+            '11:{"tmdb_id":"438631","type":"movie","title":"沙丘","original_title":"Dune",'
+            '"release_date":"2021-09-15","poster_path":"/d5NXSklXo0qyIYkgV94XAgMIckC.jpg",'
+            '"overview":"保罗·厄崔迪随家族前往宇宙最危险的星球厄拉科斯。","credits":"$99"}'
+        ),
+        '1a:{"nickname":"影巢官组"}',
+        (
+            '20:{"slug":"free115slug01","website":"115","remark":"沙丘 2160p Remux",'
+            '"user":"$1a","submitted_at":"2026-12-20 12:00:00","share_size":"58.2 GB",'
+            '"video_resolution":["2160p"],"unlock_points":0,"is_official":true}'
+        ),
+        '23:["$20"]',
+        '24:{"115":"$23"}',
+        '25:["$","div",null,{"groupData":"$24"}]',
+    ]
+    payload = json.dumps([1, "\n".join(rsc_lines)], ensure_ascii=False)
+    return f"<!doctype html><html><body><script>self.__next_f.push({payload})</script></body></html>"
+
+
 def build_search_html_with_media() -> str:
     """构造包含电影与剧集搜索条目的 re0.me 搜索页 HTML。"""
     rsc_lines = [

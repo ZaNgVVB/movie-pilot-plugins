@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
 import { createPluginApi, formatBytes } from '../api/client'
+import MediaPoster from './MediaPoster.vue'
 import TimelineDialog from './TimelineDialog.vue'
 import type {
   BatchShareTransferResponse,
@@ -63,8 +64,10 @@ const searchQuery = ref('')
 const searchType = ref('multi')
 const searching = ref(false)
 const searchWarning = ref('')
+const preferImageProxy = ref(false)
 const mediaResults = ref<Re0MediaItem[]>([])
 const selectedMedia = ref<Re0MediaItem | null>(null)
+const overviewExpanded = ref(false)
 const resourcesLoading = ref(false)
 const resourceList = ref<Re0ResourceItem[]>([])
 const re0TargetDir = ref('')
@@ -230,6 +233,19 @@ async function resetRe0Circuit() {
   }
 }
 
+function mergeMediaMetadata(base: Re0MediaItem, incoming: Re0MediaItem): Re0MediaItem {
+  const isPlaceholderTitle =
+    !base.title || base.title.trim().startsWith('TMDB ')
+  return {
+    ...base,
+    title: isPlaceholderTitle && incoming.title ? incoming.title : base.title || incoming.title,
+    original_title: base.original_title || incoming.original_title,
+    year: base.year || incoming.year,
+    poster: base.poster || incoming.poster,
+    overview: base.overview || incoming.overview,
+  }
+}
+
 async function runRe0Search() {
   const q = searchQuery.value.trim()
   if (!q) {
@@ -239,6 +255,7 @@ async function runRe0Search() {
   searching.value = true
   searchWarning.value = ''
   selectedMedia.value = null
+  overviewExpanded.value = false
   resourceList.value = []
   try {
     const res = await pluginApi.value.get<Re0SearchResponse>('re0/search', {
@@ -250,6 +267,7 @@ async function runRe0Search() {
       notify('error', res.message || '搜索失败')
       return
     }
+    preferImageProxy.value = Boolean(res.data.prefer_image_proxy)
     mediaResults.value = res.data.items
     searchWarning.value = res.data.warning || ''
     if (res.data.items.length === 0) {
@@ -265,7 +283,9 @@ async function runRe0Search() {
 }
 
 async function selectMediaItem(item: Re0MediaItem) {
+  const targetKey = `${item.media_type}:${item.tmdb_id}`
   selectedMedia.value = item
+  overviewExpanded.value = false
   resourcesLoading.value = true
   resourceList.value = []
   try {
@@ -277,14 +297,49 @@ async function selectMediaItem(item: Re0MediaItem) {
       notify('error', res.message || '加载 115 资源列表失败')
       return
     }
+    if (res.data.prefer_image_proxy !== undefined) {
+      preferImageProxy.value = Boolean(res.data.prefer_image_proxy)
+    }
+    if (res.data.media) {
+      const incoming = res.data.media
+      const idx = mediaResults.value.findIndex(
+        m => `${m.media_type}:${m.tmdb_id}` === targetKey,
+      )
+      if (idx >= 0) {
+        const merged = mergeMediaMetadata(mediaResults.value[idx], incoming)
+        mediaResults.value.splice(idx, 1, merged)
+        if (
+          selectedMedia.value &&
+          `${selectedMedia.value.media_type}:${selectedMedia.value.tmdb_id}` === targetKey
+        ) {
+          selectedMedia.value = merged
+        }
+      } else if (
+        selectedMedia.value &&
+        `${selectedMedia.value.media_type}:${selectedMedia.value.tmdb_id}` === targetKey
+      ) {
+        selectedMedia.value = mergeMediaMetadata(selectedMedia.value, incoming)
+      }
+    }
+    if (
+      !selectedMedia.value ||
+      `${selectedMedia.value.media_type}:${selectedMedia.value.tmdb_id}` !== targetKey
+    ) {
+      return
+    }
     resourceList.value = res.data.resources
     if (res.data.resources.length === 0) {
-      notify('info', `${item.title} 在 re0.me 暂无可用 115 资源`)
+      notify('info', `${selectedMedia.value.title} 在 re0.me 暂无可用 115 资源`)
     }
   } catch (err) {
     notify('error', `拉取 115 资源列表异常：${err instanceof Error ? err.message : String(err)}`)
   } finally {
-    resourcesLoading.value = false
+    if (
+      selectedMedia.value &&
+      `${selectedMedia.value.media_type}:${selectedMedia.value.tmdb_id}` === targetKey
+    ) {
+      resourcesLoading.value = false
+    }
   }
 }
 
@@ -933,13 +988,23 @@ onUnmounted(() => {
                   @click="selectMediaItem(item)"
                 >
                   <v-card-text class="re0-media-card-body">
-                    <div class="re0-media-title">{{ item.title }}</div>
-                    <div class="re0-media-meta">
-                      <v-chip size="x-small" label>
-                        {{ item.media_type === 'tv' ? '剧集' : '电影' }}
-                      </v-chip>
-                      <span v-if="item.year">{{ item.year }}</span>
-                      <span>TMDB #{{ item.tmdb_id }}</span>
+                    <MediaPoster
+                      :src="item.poster"
+                      :title="item.title"
+                      :media-type="item.media_type"
+                      :prefer-proxy="preferImageProxy"
+                      :width="48"
+                      :height="72"
+                    />
+                    <div class="re0-media-content">
+                      <div class="re0-media-title" :title="item.title">{{ item.title }}</div>
+                      <div class="re0-media-meta">
+                        <v-chip size="x-small" label>
+                          {{ item.media_type === 'tv' ? '剧集' : '电影' }}
+                        </v-chip>
+                        <span v-if="item.year">{{ item.year }}</span>
+                        <span>TMDB #{{ item.tmdb_id }}</span>
+                      </div>
                     </div>
                   </v-card-text>
                 </v-card>
@@ -961,6 +1026,76 @@ onUnmounted(() => {
                   color="primary"
                 />
               </div>
+
+              <!-- 选中影片封面信息横幅（纯展示 + 可折叠简介） -->
+              <v-card
+                v-if="selectedMedia"
+                variant="tonal"
+                class="re0-selected-banner"
+              >
+                <v-card-text class="re0-selected-banner-body">
+                  <MediaPoster
+                    :src="selectedMedia.poster"
+                    :title="selectedMedia.title"
+                    :media-type="selectedMedia.media_type"
+                    :prefer-proxy="preferImageProxy"
+                    :width="76"
+                    :height="114"
+                  />
+                  <div class="re0-selected-info">
+                    <div class="re0-selected-title-row">
+                      <span class="re0-selected-title">{{ selectedMedia.title }}</span>
+                      <span
+                        v-if="
+                          selectedMedia.original_title &&
+                          selectedMedia.original_title !== selectedMedia.title
+                        "
+                        class="re0-selected-original"
+                      >
+                        {{ selectedMedia.original_title }}
+                      </span>
+                    </div>
+                    <div class="re0-selected-meta">
+                      <v-chip size="x-small" label color="primary" variant="tonal">
+                        {{ selectedMedia.media_type === 'tv' ? '剧集' : '电影' }}
+                      </v-chip>
+                      <v-chip v-if="selectedMedia.year" size="x-small" label variant="tonal">
+                        {{ selectedMedia.year }}
+                      </v-chip>
+                      <v-chip size="x-small" label variant="outlined">
+                        TMDB #{{ selectedMedia.tmdb_id }}
+                      </v-chip>
+                      <v-chip
+                        v-if="!resourcesLoading"
+                        size="x-small"
+                        label
+                        :color="resourceList.length > 0 ? 'success' : 'secondary'"
+                        variant="tonal"
+                      >
+                        {{ resourceList.length }} 条 115 资源
+                      </v-chip>
+                    </div>
+                    <div v-if="selectedMedia.overview" class="re0-selected-overview-wrap">
+                      <div
+                        class="re0-selected-overview"
+                        :class="{ 're0-selected-overview-clamped': !overviewExpanded }"
+                      >
+                        {{ selectedMedia.overview }}
+                      </div>
+                      <v-btn
+                        v-if="selectedMedia.overview.length > 90"
+                        size="x-small"
+                        variant="text"
+                        color="primary"
+                        class="re0-overview-toggle"
+                        @click="overviewExpanded = !overviewExpanded"
+                      >
+                        {{ overviewExpanded ? '收起简介' : '展开简介' }}
+                      </v-btn>
+                    </div>
+                  </div>
+                </v-card-text>
+              </v-card>
 
               <div v-if="!selectedMedia" class="re0-empty-hint">
                 请在左侧选择一部影视查看其 re0.me 115 网盘资源。
@@ -1522,7 +1657,7 @@ onUnmounted(() => {
 
 .re0-split-grid {
   display: grid;
-  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
   gap: 14px;
   margin-top: 14px;
 }
@@ -1560,13 +1695,29 @@ onUnmounted(() => {
 }
 
 .re0-media-card-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
   padding: 10px 12px;
+}
+
+.re0-media-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .re0-media-title {
   font-size: 14px;
   font-weight: 600;
-  margin-bottom: 4px;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 
 .re0-media-meta {
@@ -1576,6 +1727,79 @@ onUnmounted(() => {
   gap: 6px;
   font-size: 12px;
   opacity: 0.8;
+}
+
+.re0-selected-banner {
+  margin-bottom: 10px;
+}
+
+.re0-selected-banner-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 12px;
+}
+
+.re0-selected-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.re0-selected-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.re0-selected-title {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.re0-selected-original {
+  font-size: 13px;
+  opacity: 0.72;
+  word-break: break-word;
+}
+
+.re0-selected-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.re0-selected-overview-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.re0-selected-overview {
+  font-size: 12.5px;
+  line-height: 1.5;
+  opacity: 0.84;
+  word-break: break-word;
+}
+
+.re0-selected-overview-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.re0-overview-toggle {
+  padding-inline: 4px;
+  min-width: 0;
+  height: 22px;
 }
 
 .re0-resource-card-body {
