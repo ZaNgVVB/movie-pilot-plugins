@@ -99,6 +99,7 @@ interface PreviewSessionContext {
   receiveCode: string
   title: string
   targetDir: string
+  reloadNonce: number
   re0Resource?: Re0ResourceItem
   re0SpentPoints?: number
 }
@@ -106,6 +107,7 @@ interface PreviewSessionContext {
 const previewDialog = ref(false)
 const previewContext = ref<PreviewSessionContext | null>(null)
 const previewSubmitting = ref(false)
+let previewReloadSeq = 0
 
 // Tab 3: 订阅自动搜转与历史记录
 const runningSync = ref(false)
@@ -608,6 +610,7 @@ async function requestRe0Preview(
       }
     }
 
+    previewReloadSeq += 1
     previewContext.value = {
       sourceMode: 're0',
       shareUrl: res.data.share_url,
@@ -617,6 +620,7 @@ async function requestRe0Preview(
         ? `${selectedMedia.value.title} - ${resource.title}`
         : resource.title,
       targetDir: re0TargetDir.value || statusData.value?.default_target_dir || '/我的接收/Re0转存',
+      reloadNonce: previewReloadSeq,
       re0Resource: resource,
       re0SpentPoints: res.data.already_owned ? 0 : res.data.unlock_points,
     }
@@ -674,6 +678,7 @@ async function parseShareInput() {
 }
 
 function openSharePreview(link: ParsedShareLink) {
+  previewReloadSeq += 1
   previewContext.value = {
     sourceMode: 'share',
     shareUrl: link.normalized_url,
@@ -681,6 +686,7 @@ function openSharePreview(link: ParsedShareLink) {
     receiveCode: link.receive_code || shareManualCode.value.trim(),
     title: `115 分享 ${link.share_code}`,
     targetDir: shareTargetDir.value || statusData.value?.default_target_dir || '/我的接收/Re0转存',
+    reloadNonce: previewReloadSeq,
   }
   previewDialog.value = true
 }
@@ -1571,6 +1577,7 @@ onUnmounted(() => {
       :target-dir="previewContext?.targetDir || ''"
       :submitting="previewSubmitting"
       :refreshing-link="Boolean(previewContext?.re0Resource && unlockingSlug === previewContext.re0Resource.slug)"
+      :reload-nonce="previewContext?.reloadNonce || 0"
       @confirm-transfer="handlePreviewTransfer"
       @refresh-link="handleRefreshRe0PreviewLink"
       @error="msg => notify('error', msg)"

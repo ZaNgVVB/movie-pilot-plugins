@@ -140,7 +140,7 @@ export interface SharePreviewResponse {
   share_title: string
   total_size: number
   total_count: number
-  current_cid: number
+  current_cid: string
   offset?: number
   has_more: boolean
   items: ShareFileNode[]

@@ -16,7 +16,9 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
+
+from app.sdk.logging import logger
 
 from .config import Re0TransferConfig
 from .schemas import (
@@ -93,29 +95,102 @@ def classify_115_error(resp: Any) -> Tuple[str, str]:
     return (f"errno_{errno}" if errno else "transfer_failed"), (raw_msg or "115 接口返回失败")
 
 
+def _normalize_cid(raw_cid: Union[str, int, None]) -> Tuple[int, str]:
+    """将 115 目录 ID 安全转为任意精度 Python int 与精确字符串（防 JS 64 位精度丢失）。"""
+    text = str(raw_cid if raw_cid is not None else "0").strip()
+    if not text or text == "0":
+        return 0, "0"
+    if not text.isdigit():
+        raise P115ServiceError(f"无效的 115 目录 ID：{text}", error_code="invalid_cid")
+    val = int(text)
+    return val, str(val)
+
+
+def _non_zero_id(value: Any) -> str:
+    text = str(value if value is not None else "").strip()
+    return text if text and text != "0" else ""
+
+
 def _extract_file_node(item: Dict[str, Any]) -> Optional[ShareFileNode]:
-    """从 115 `share_snap` 单项字典构造 `ShareFileNode`。"""
+    """从 115 `share_snap` / `share_snap_app` 单项字典构造 `ShareFileNode`。
+
+    完整兼容 115 三套返回结构：
+    1. Web `share_snap`: 目录 `{cid, pid, n, fc=0}`，文件 `{fid, cid, n, s, sha}`
+    2. App `share_snap_app`: 目录 `{fid, pid, fn, fc="0"}`，文件 `{fid, pid, fn, fs, fc="1", sha1}`
+    3. App2: `{file_id|category_id, file_name|category_name, file_category, file_size}`
+    """
     if not isinstance(item, dict):
         return None
-    name = str(item.get("n") or item.get("name") or "").strip()
-    fid = item.get("fid")
-    cid = item.get("cid")
-    # 115 share_snap 中：文件通常有 fid 且无目录标记，目录通常无 fid（仅 cid）或 is_dir=True
-    is_dir = bool(item.get("is_dir")) or (not fid and cid is not None)
-    file_id = str(cid if is_dir else (fid or item.get("id") or "")).strip()
-    if not file_id or not name:
+
+    name = str(
+        item.get("n")
+        or item.get("fn")
+        or item.get("name")
+        or item.get("file_name")
+        or item.get("category_name")
+        or ""
+    ).strip()
+    if not name:
         return None
+
+    fid_str = _non_zero_id(item.get("fid") or item.get("file_id"))
+    cid_str = _non_zero_id(item.get("cid") or item.get("category_id"))
+    pid_str = _non_zero_id(item.get("pid") or item.get("parent_id"))
+    id_str = _non_zero_id(item.get("id"))
+    sha_str = str(item.get("sha") or item.get("sha1") or item.get("file_sha1") or "").strip()
+
+    # 按 p115client 规则判定目录或文件
+    if "is_dir" in item and item.get("is_dir") is not None:
+        is_dir = bool(item.get("is_dir"))
+    elif "fc" in item and str(item.get("fc")).strip() != "":
+        try:
+            is_dir = int(str(item.get("fc")).strip()) == 0
+        except ValueError:
+            is_dir = not bool(fid_str)
+    elif "file_category" in item and str(item.get("file_category")).strip() != "":
+        try:
+            is_dir = int(str(item.get("file_category")).strip()) == 0
+        except ValueError:
+            is_dir = not bool(fid_str)
+    elif sha_str:
+        is_dir = False
+    elif "fn" in item:
+        is_dir = not bool(item.get("fs") or item.get("s"))
+    else:
+        # Web 格式：文件有非零 fid，目录仅 cid 无 fid
+        is_dir = (not fid_str) and bool(cid_str)
+
+    if is_dir:
+        # App 格式目录 ID 在 fid，Web 格式目录 ID 在 cid
+        dir_id = (fid_str or cid_str or id_str) if "fn" in item else (cid_str or fid_str or id_str)
+        file_id = dir_id
+        node_cid = dir_id
+    else:
+        file_id = fid_str or id_str or cid_str
+        node_cid = cid_str or pid_str
+
+    if not file_id:
+        return None
+
     try:
-        size = int(item.get("s") or item.get("size") or 0)
+        raw_size = item.get("s")
+        if raw_size is None:
+            raw_size = item.get("fs")
+        if raw_size is None:
+            raw_size = item.get("file_size")
+        if raw_size is None:
+            raw_size = item.get("size")
+        size = int(raw_size or 0)
     except (TypeError, ValueError):
         size = 0
+
     return ShareFileNode(
         file_id=file_id,
         name=name,
         is_dir=is_dir,
         size=max(0, size),
-        cid=str(cid or ""),
-        sha1=str(item.get("sha") or item.get("sha1") or ""),
+        cid=node_cid,
+        sha1=sha_str,
     )
 
 
@@ -412,12 +487,51 @@ class P115TransferService:
 
         return current_cid
 
+    def _call_share_snap(
+        self,
+        handle: ResolvedP115Handle,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """调用 115 分享快照接口；Web 端返回空列表时自动尝试 `share_snap_app` 兜底。"""
+        resp = self._throttled(lambda: handle.client.share_snap(payload))
+        if not isinstance(resp, dict) or not resp.get("state"):
+            code, msg = classify_115_error(resp)
+            # 若 web 端失败但具备 share_snap_app，且非明确访问码/失效错误，可尝试 app 端
+            if (
+                code not in ("invalid_receive_code", "share_expired", "cookie_expired")
+                and hasattr(handle.client, "share_snap_app")
+            ):
+                try:
+                    app_resp = self._throttled(lambda: handle.client.share_snap_app(payload))
+                    if isinstance(app_resp, dict) and app_resp.get("state"):
+                        return app_resp
+                except Exception:
+                    pass
+            raise P115ServiceError(msg, error_code=code)
+
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        raw_list = data.get("list") if isinstance(data.get("list"), list) else []
+        if not raw_list and int(payload.get("offset") or 0) == 0 and hasattr(handle.client, "share_snap_app"):
+            shareinfo = data.get("shareinfo") if isinstance(data.get("shareinfo"), dict) else {}
+            forbid_reason = str(shareinfo.get("forbid_reason") or "").strip()
+            if not forbid_reason:
+                try:
+                    app_resp = self._throttled(lambda: handle.client.share_snap_app(payload))
+                    if isinstance(app_resp, dict) and app_resp.get("state"):
+                        app_data = app_resp.get("data") if isinstance(app_resp.get("data"), dict) else {}
+                        if isinstance(app_data.get("list"), list) and app_data["list"]:
+                            return app_resp
+                except Exception:
+                    pass
+
+        return resp
+
     def preview_share(
         self,
         url: str,
         *,
         receive_code: str = "",
-        cid: int = 0,
+        cid: Union[str, int] = "0",
         limit: int = 200,
         offset: int = 0,
     ) -> SharePreviewResponse:
@@ -426,22 +540,31 @@ class P115TransferService:
         if not parsed:
             raise P115ServiceError("无效的 115 分享链接", error_code="invalid_share_url")
 
+        cid_int, cid_str = _normalize_cid(cid)
         handle = self.resolve_handle()
         payload = {
             "share_code": parsed.share_code,
             "receive_code": parsed.receive_code,
-            "cid": int(cid),
+            "cid": cid_int,
             "limit": int(limit),
-            "offset": int(offset),
+            "offset": max(0, int(offset)),
         }
-        resp = self._throttled(lambda: handle.client.share_snap(payload))
-        if not isinstance(resp, dict) or not resp.get("state"):
-            code, msg = classify_115_error(resp)
-            raise P115ServiceError(msg, error_code=code)
+        resp = self._call_share_snap(handle, payload)
 
         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
         shareinfo = data.get("shareinfo") if isinstance(data.get("shareinfo"), dict) else {}
         raw_list = data.get("list") if isinstance(data.get("list"), list) else []
+
+        if not raw_list:
+            forbid_reason = str(shareinfo.get("forbid_reason") or "").strip()
+            if forbid_reason:
+                raise P115ServiceError(f"115 分享不可访问：{forbid_reason}", error_code="share_forbidden")
+            share_state = shareinfo.get("share_state")
+            if share_state is not None and str(share_state).strip() not in ("", "1"):
+                raise P115ServiceError(
+                    f"115 分享当前不可访问（share_state={share_state}），可能审核中、已取消或已失效",
+                    error_code="share_unavailable",
+                )
 
         nodes: List[ShareFileNode] = []
         for entry in raw_list:
@@ -449,8 +572,17 @@ class P115TransferService:
             if node:
                 nodes.append(node)
 
+        if not nodes:
+            first_keys = sorted(raw_list[0].keys()) if raw_list and isinstance(raw_list[0], dict) else []
+            logger.warning(
+                f"【Re0Transfer115】115 share_snap 返回空展示列表: share_code={parsed.share_code}, "
+                f"cid={cid_str}, offset={offset}, count={data.get('count')}, "
+                f"raw_list_len={len(raw_list)}, first_item_keys={first_keys}, "
+                f"share_state={shareinfo.get('share_state')}"
+            )
+
         raw_count = data.get("count")
-        if raw_count is None and int(cid) == 0:
+        if raw_count is None and cid_int == 0:
             raw_count = shareinfo.get("file_count")
         try:
             total_count = int(raw_count) if raw_count is not None else len(nodes)
@@ -468,7 +600,7 @@ class P115TransferService:
             share_title=str(shareinfo.get("share_title") or ""),
             total_size=max(0, total_size),
             total_count=safe_count,
-            current_cid=int(cid),
+            current_cid=cid_str,
             offset=max(0, int(offset)),
             has_more=bool(nodes) and (max(0, int(offset)) + len(nodes) < safe_count),
             items=nodes,
@@ -494,10 +626,7 @@ class P115TransferService:
                 "limit": page_size,
                 "offset": offset,
             }
-            resp = self._throttled(lambda p=payload: handle.client.share_snap(p))
-            if not isinstance(resp, dict) or not resp.get("state"):
-                code, msg = classify_115_error(resp)
-                raise P115ServiceError(msg, error_code=code)
+            resp = self._call_share_snap(handle, payload)
 
             data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
             raw_list = data.get("list") if isinstance(data.get("list"), list) else []

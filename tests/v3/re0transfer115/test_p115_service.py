@@ -253,3 +253,95 @@ def test_preview_pagination_and_empty_subdir_count() -> None:
     assert res.selected_count == 2
     assert len(client.snap_calls) == snap_before
     assert client.received_payloads[-1]["file_id"] == "s1_ep1,s2_ep1"
+
+
+def test_large_64bit_cid_precision_app_format_fallback_and_forbid_reason() -> None:
+    large_cid = "2985772146878523756"
+    large_fid = "2985772146878523999"
+
+    class _FallbackClient(_Fake115Client):
+        def __init__(self) -> None:
+            super().__init__("fallback")
+            self.app_calls: List[Dict[str, Any]] = []
+            self.mode = "app_fallback"
+
+        def share_snap(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+            self.snap_calls.append(payload)
+            if self.mode == "forbid":
+                return {
+                    "state": True,
+                    "data": {
+                        "count": 0,
+                        "shareinfo": {
+                            "share_title": "违规分享",
+                            "share_state": 0,
+                            "forbid_reason": "该分享包含违规内容",
+                        },
+                        "list": [],
+                    },
+                }
+            if self.mode == "web_zero_fid":
+                return {
+                    "state": True,
+                    "data": {
+                        "count": 1,
+                        "shareinfo": {"share_title": "剧集", "share_state": 1, "file_size": 100},
+                        "list": [
+                            {"fid": "0", "cid": large_cid, "pid": "0", "n": "第1季", "fc": 0, "s": 0},
+                        ],
+                    },
+                }
+            # web 返回空列表，触发 share_snap_app 兜底
+            return {
+                "state": True,
+                "data": {"count": 0, "shareinfo": {"share_title": "剧集", "share_state": 1}, "list": []},
+            }
+
+        def share_snap_app(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+            self.app_calls.append(payload)
+            return {
+                "state": True,
+                "data": {
+                    "count": 2,
+                    "shareinfo": {"share_title": "剧集 App", "share_state": 1, "file_size": 2048},
+                    "list": [
+                        {"fid": large_cid, "pid": "0", "fn": "Season 1", "fc": "0", "fs": 0},
+                        {"fid": large_fid, "pid": large_cid, "fn": "S01E01.mkv", "fc": "1", "fs": 2048, "sha1": "XYZ"},
+                    ],
+                },
+            }
+
+    client = _FallbackClient()
+    plugin = _FakeP115DiskPlugin(client, enabled=True)
+    svc = P115TransferService(
+        Re0TransferConfig(p115_request_interval=0.5),
+        running_plugins_getter=lambda: {"P115Disk": plugin},
+    )
+    svc._stop_event.wait = lambda timeout=0: False  # type: ignore[method-assign]
+
+    # 1. 19 位字符串 cid 无损透传 + share_snap 返回空时回退 share_snap_app 解析 fn/fc/fs 格式
+    preview = svc.preview_share("https://115cdn.com/s/sw3app?password=abcd", cid=large_cid)
+    assert preview.current_cid == large_cid
+    assert client.snap_calls[-1]["cid"] == int(large_cid)
+    assert len(client.app_calls) == 1
+    assert len(preview.items) == 2
+    assert preview.items[0].is_dir is True
+    assert preview.items[0].file_id == large_cid
+    assert preview.items[0].cid == large_cid
+    assert preview.items[1].is_dir is False
+    assert preview.items[1].file_id == large_fid
+    assert preview.items[1].size == 2048
+
+    # 2. Web 格式中 fid="0" 的目录项不被误判为文件
+    client.mode = "web_zero_fid"
+    web_prev = svc.preview_share("https://115cdn.com/s/sw3app?password=abcd", cid="0")
+    assert web_prev.current_cid == "0"
+    assert len(web_prev.items) == 1
+    assert web_prev.items[0].is_dir is True
+    assert web_prev.items[0].cid == large_cid
+
+    # 3. shareinfo.forbid_reason 非空时直接抛出明确异常，而非静默空列表
+    client.mode = "forbid"
+    with pytest.raises(P115ServiceError) as exc_info:
+        svc.preview_share("https://115cdn.com/s/sw3app?password=abcd", cid="0")
+    assert "违规" in str(exc_info.value)

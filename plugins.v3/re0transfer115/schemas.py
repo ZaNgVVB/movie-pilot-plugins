@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -203,7 +203,7 @@ class SharePreviewRequest(BaseModel):
 
     url: str = Field(min_length=1)
     receive_code: str = ""
-    cid: int = 0
+    cid: Union[str, int] = "0"
     limit: int = Field(default=200, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -227,7 +227,7 @@ class SharePreviewResponse(BaseModel):
     share_title: str = ""
     total_size: int = 0
     total_count: int = 0
-    current_cid: int = 0
+    current_cid: str = "0"
     offset: int = 0
     has_more: bool = False
     items: List[ShareFileNode] = Field(default_factory=list)

@@ -15,7 +15,7 @@ export interface SelectedNodeRecord {
   name: string
   isDir: boolean
   size: number
-  parentCid: number
+  parentCid: string
   parentPath: string
   ancestorCids: string[]
   episodeLabel: string
@@ -44,6 +44,7 @@ const props = withDefaults(
     targetDir?: string
     submitting?: boolean
     refreshingLink?: boolean
+    reloadNonce?: number
   }>(),
   {
     receiveCode: '',
@@ -51,6 +52,7 @@ const props = withDefaults(
     targetDir: '',
     submitting: false,
     refreshingLink: false,
+    reloadNonce: 0,
   },
 )
 
@@ -73,8 +75,8 @@ const loadingAll = ref(false)
 const stopLoadAllRequested = ref(false)
 const previewMeta = ref<SharePreviewResponse | null>(null)
 const currentItems = ref<ShareFileNode[]>([])
-const breadcrumbs = ref<Array<{ cid: number; name: string }>>([
-  { cid: 0, name: '分享根目录' },
+const breadcrumbs = ref<Array<{ cid: string; name: string }>>([
+  { cid: '0', name: '分享根目录' },
 ])
 const loadError = ref('')
 const effectiveReceiveCode = ref('')
@@ -92,15 +94,15 @@ const selectionHint = ref('')
 const selectedMap = ref<Record<string, SelectedNodeRecord>>({})
 const showSelectedDrawer = ref(false)
 
-const currentCid = computed(() => breadcrumbs.value[breadcrumbs.value.length - 1]?.cid ?? 0)
+const currentCid = computed(() => breadcrumbs.value[breadcrumbs.value.length - 1]?.cid ?? '0')
 const currentPathLabel = computed(() =>
   breadcrumbs.value.map(b => b.name).join(' / '),
 )
 const currentAncestorCids = computed(() =>
   breadcrumbs.value
     .slice(1)
-    .map(b => String(b.cid))
-    .filter(Boolean),
+    .map(b => b.cid)
+    .filter(cid => Boolean(cid) && cid !== '0'),
 )
 
 const hasMore = computed(() => Boolean(previewMeta.value?.has_more))
@@ -163,7 +165,7 @@ const selectedTotalSize = computed(() =>
 )
 
 const selectedGroups = computed(() => {
-  const groups = new Map<string, { path: string; parentCid: number; items: SelectedNodeRecord[] }>()
+  const groups = new Map<string, { path: string; parentCid: string; items: SelectedNodeRecord[] }>()
   for (const rec of selectedList.value) {
     const key = `${rec.parentCid}::${rec.parentPath}`
     const existing = groups.get(key)
@@ -405,7 +407,7 @@ function applyQuickRangeChip(expr: string) {
   applyEpisodeRange(false)
 }
 
-async function fetchDirectoryPage(cid: number, offset: number, append: boolean) {
+async function fetchDirectoryPage(cid: string, offset: number, append: boolean) {
   if (!props.shareUrl) return false
   const seq = ++requestSeq
   loadError.value = ''
@@ -419,7 +421,7 @@ async function fetchDirectoryPage(cid: number, offset: number, append: boolean) 
     const res = await props.pluginApi.post<SharePreviewResponse>('share/preview', {
       url: props.shareUrl,
       receive_code: effectiveReceiveCode.value || '',
-      cid,
+      cid: cid || '0',
       limit: PAGE_SIZE,
       offset,
     })
@@ -456,29 +458,31 @@ async function fetchDirectoryPage(cid: number, offset: number, append: boolean) 
   }
 }
 
-async function navigateToCid(cid: number, folderName?: string) {
+async function navigateToCid(cid: string, folderName?: string) {
+  const safeCid = String(cid || '0').trim() || '0'
   stopLoadAllRequested.value = true
   loadingAll.value = false
   nameFilter.value = ''
   selectionHint.value = ''
-  if (cid === 0) {
-    breadcrumbs.value = [{ cid: 0, name: '分享根目录' }]
+  if (safeCid === '0') {
+    breadcrumbs.value = [{ cid: '0', name: '分享根目录' }]
   } else if (folderName) {
-    const idx = breadcrumbs.value.findIndex(b => b.cid === cid)
+    const idx = breadcrumbs.value.findIndex(b => b.cid === safeCid)
     if (idx >= 0) {
       breadcrumbs.value = breadcrumbs.value.slice(0, idx + 1)
     } else {
-      breadcrumbs.value = [...breadcrumbs.value, { cid, name: folderName }]
+      breadcrumbs.value = [...breadcrumbs.value, { cid: safeCid, name: folderName }]
     }
   }
   currentItems.value = []
-  await fetchDirectoryPage(cid, 0, false)
+  await fetchDirectoryPage(safeCid, 0, false)
 }
 
 function enterFolder(node: ShareFileNode) {
   if (!node.is_dir) return
-  const nextCid = Number(node.cid || node.file_id)
-  if (!Number.isNaN(nextCid)) {
+  // 保持 19 位 64-bit 目录 ID 为精确字符串，严禁使用 Number() 避免精度丢失
+  const nextCid = String(node.cid || node.file_id || '').trim()
+  if (nextCid && nextCid !== '0') {
     navigateToCid(nextCid, node.name)
   }
 }
@@ -556,10 +560,10 @@ function nodeIcon(node: ShareFileNode): string {
   return 'mdi-file-outline'
 }
 
-// 每次打开弹窗或切换分享链接/访问码时重置状态并加载根目录
+// 每次打开弹窗、切换分享链接/访问码或强制刷新时重置状态并加载根目录
 watch(
-  () => [props.modelValue, props.shareUrl, props.receiveCode] as const,
-  ([open, url, code], prev) => {
+  () => [props.modelValue, props.shareUrl, props.receiveCode, props.reloadNonce] as const,
+  ([open, url, code, nonce], prev) => {
     if (!open) {
       stopLoadAllRequested.value = true
       loadingAll.value = false
@@ -569,7 +573,8 @@ watch(
     const prevOpen = prev?.[0]
     const prevUrl = prev?.[1]
     const prevCode = prev?.[2]
-    if (!prevOpen || url !== prevUrl || code !== prevCode) {
+    const prevNonce = prev?.[3]
+    if (!prevOpen || url !== prevUrl || code !== prevCode || nonce !== prevNonce) {
       effectiveReceiveCode.value = (code || '').trim()
       manualCodeInput.value = effectiveReceiveCode.value
       selectedMap.value = {}
@@ -579,9 +584,9 @@ watch(
       selectionHint.value = ''
       previewMeta.value = null
       currentItems.value = []
-      breadcrumbs.value = [{ cid: 0, name: '分享根目录' }]
+      breadcrumbs.value = [{ cid: '0', name: '分享根目录' }]
       if (url) {
-        fetchDirectoryPage(0, 0, false)
+        fetchDirectoryPage('0', 0, false)
       }
     }
   },
@@ -859,7 +864,26 @@ watch(
           正在通过 115 share_snap 读取目录树...
         </div>
         <div v-else-if="currentItems.length === 0" class="re0-sp-empty">
-          当前目录下暂无可展示的文件条目。
+          <span>当前目录下暂无可展示的文件条目。</span>
+          <v-btn
+            size="x-small"
+            variant="tonal"
+            color="primary"
+            prepend-icon="mdi-refresh"
+            @click="fetchDirectoryPage(currentCid, 0, false)"
+          >
+            重新加载
+          </v-btn>
+          <v-btn
+            v-if="sourceMode === 're0' && !loadError"
+            size="x-small"
+            variant="text"
+            color="warning"
+            :loading="refreshingLink"
+            @click="emit('refresh-link')"
+          >
+            重新获取链接
+          </v-btn>
         </div>
         <div v-else-if="visibleItems.length === 0" class="re0-sp-empty">
           当前过滤条件未匹配任何条目，可清空关键词查看全部 {{ currentItems.length }} 项。
