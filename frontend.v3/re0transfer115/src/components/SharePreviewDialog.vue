@@ -26,6 +26,7 @@ export interface PreviewTransferPayload {
   mode: 'selected' | 'all'
   selectedCount: number
   selectedSummary: string
+  receiveCode: string
 }
 
 const PAGE_SIZE = 200
@@ -42,18 +43,21 @@ const props = withDefaults(
     title?: string
     targetDir?: string
     submitting?: boolean
+    refreshingLink?: boolean
   }>(),
   {
     receiveCode: '',
     title: '',
     targetDir: '',
     submitting: false,
+    refreshingLink: false,
   },
 )
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: boolean): void
   (e: 'confirm-transfer', payload: PreviewTransferPayload): void
+  (e: 'refresh-link'): void
   (e: 'error', msg: string): void
 }>()
 
@@ -73,6 +77,8 @@ const breadcrumbs = ref<Array<{ cid: number; name: string }>>([
   { cid: 0, name: '分享根目录' },
 ])
 const loadError = ref('')
+const effectiveReceiveCode = ref('')
+const manualCodeInput = ref('')
 let requestSeq = 0
 
 // 筛选与范围选集控件
@@ -412,7 +418,7 @@ async function fetchDirectoryPage(cid: number, offset: number, append: boolean) 
   try {
     const res = await props.pluginApi.post<SharePreviewResponse>('share/preview', {
       url: props.shareUrl,
-      receive_code: props.receiveCode || '',
+      receive_code: effectiveReceiveCode.value || '',
       cid,
       limit: PAGE_SIZE,
       offset,
@@ -522,6 +528,7 @@ function submitSelected() {
     mode: 'selected',
     selectedCount: fileIds.length,
     selectedSummary: summary,
+    receiveCode: effectiveReceiveCode.value,
   })
 }
 
@@ -531,7 +538,14 @@ function submitWholeShare() {
     mode: 'all',
     selectedCount: 0,
     selectedSummary: '整包转存',
+    receiveCode: effectiveReceiveCode.value,
   })
+}
+
+async function retryWithManualCode() {
+  effectiveReceiveCode.value = manualCodeInput.value.trim()
+  currentItems.value = []
+  await fetchDirectoryPage(currentCid.value, 0, false)
 }
 
 function nodeIcon(node: ShareFileNode): string {
@@ -542,10 +556,10 @@ function nodeIcon(node: ShareFileNode): string {
   return 'mdi-file-outline'
 }
 
-// 每次打开弹窗或切换分享链接时重置状态并加载根目录
+// 每次打开弹窗或切换分享链接/访问码时重置状态并加载根目录
 watch(
   () => [props.modelValue, props.shareUrl, props.receiveCode] as const,
-  ([open, url], prev) => {
+  ([open, url, code], prev) => {
     if (!open) {
       stopLoadAllRequested.value = true
       loadingAll.value = false
@@ -554,7 +568,10 @@ watch(
     }
     const prevOpen = prev?.[0]
     const prevUrl = prev?.[1]
-    if (!prevOpen || url !== prevUrl) {
+    const prevCode = prev?.[2]
+    if (!prevOpen || url !== prevUrl || code !== prevCode) {
+      effectiveReceiveCode.value = (code || '').trim()
+      manualCodeInput.value = effectiveReceiveCode.value
       selectedMap.value = {}
       showSelectedDrawer.value = false
       rangeInput.value = ''
@@ -801,7 +818,40 @@ watch(
           density="compact"
           class="re0-sp-alert"
         >
-          {{ loadError }}
+          <div class="re0-sp-error-block">
+            <span>{{ loadError }}</span>
+            <div class="re0-sp-error-actions">
+              <v-text-field
+                v-model="manualCodeInput"
+                label="输入/修正 4 位访问码"
+                density="compact"
+                variant="outlined"
+                hide-details
+                class="re0-sp-code-retry-input"
+                @keyup.enter="retryWithManualCode"
+              />
+              <v-btn
+                size="small"
+                variant="tonal"
+                color="primary"
+                :loading="loading"
+                @click="retryWithManualCode"
+              >
+                重试预览
+              </v-btn>
+              <v-btn
+                v-if="sourceMode === 're0'"
+                size="small"
+                variant="text"
+                color="warning"
+                :loading="refreshingLink"
+                prepend-icon="mdi-refresh"
+                @click="emit('refresh-link')"
+              >
+                重新获取链接
+              </v-btn>
+            </div>
+          </div>
         </v-alert>
 
         <div v-if="loading" class="re0-sp-empty">
@@ -1101,6 +1151,23 @@ watch(
 
 .re0-sp-alert {
   margin-bottom: 0;
+}
+
+.re0-sp-error-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.re0-sp-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.re0-sp-code-retry-input {
+  flex: 0 1 200px;
 }
 
 .re0-sp-alert-row {

@@ -13,6 +13,7 @@ from app.plugins.re0transfer115.re0_client import (
     Re0ChallengeError,
     Re0WebClient,
     extract_next_f_chunks_from_html,
+    extract_share_link_from_resource_page,
     normalize_poster_url,
     parse_detail_media_from_rsc_chunks,
     parse_direct_tmdb_query,
@@ -319,3 +320,70 @@ def test_parse_detail_media_and_get_resources_with_media_zero_extra_requests() -
     assert detail_media is not None
     assert detail_media.title == "沙丘"
     assert detail_media.poster.endswith("/d5NXSklXo0qyIYkgV94XAgMIckC.jpg")
+
+
+def test_unlock_extracts_clean_receive_code_from_next_f_rsc_and_split_access_code() -> None:
+    import json
+
+    # Case A: Next.js __next_f 内嵌 JSON 转义的 ?password=k9m2\" 不得粘连反斜杠
+    rsc_a = json.dumps(
+        [1, '1a:{"url":"https://115cdn.com/s/swlo58o33q6?password=k9m2"}\n'],
+        ensure_ascii=False,
+    )
+    html_a = f"<!doctype html><html><body><script>self.__next_f.push({rsc_a})</script></body></html>"
+    calls: List[str] = []
+    client_a = Re0WebClient(
+        Re0TransferConfig(re0_cookie="token=ok"),
+        http_client_factory=lambda: _FakeHttpClient(
+            [_FakeResp(status_code=200, text=html_a), _FakeResp(status_code=200, text=html_a)],
+            calls,
+        ),
+    )
+    out_a = client_a.unlock_resource("4bb89250a1864ae292ffcd78424060cd")
+    assert out_a.already_owned is True
+    assert out_a.receive_code == "k9m2"
+    assert out_a.share_url == "https://115cdn.com/s/swlo58o33q6?password=k9m2"
+
+    # Case B: URL 与 access_code 分离字段（且存在无关对象的 code 字段）
+    rsc_b = json.dumps(
+        [
+            1,
+            '10:{"code":"zhCN","label":"简体中文"}\n'
+            '11:{"url":"https://115cdn.com/s/swlo58o33q6","access_code":"x7y8"}\n',
+        ],
+        ensure_ascii=False,
+    )
+    html_b = f"<!doctype html><html><body><script>self.__next_f.push({rsc_b})</script></body></html>"
+    extracted_b = extract_share_link_from_resource_page(
+        extract_next_f_chunks_from_html(html_b),
+        html_b,
+    )
+    assert extracted_b is not None
+    assert extracted_b.share_code == "swlo58o33q6"
+    assert extracted_b.receive_code == "x7y8"
+    assert extracted_b.normalized_url == "https://115cdn.com/s/swlo58o33q6?password=x7y8"
+
+    # Case C: 忽略 <script> 中的无关 code=2000，正确从可视 HTML 提取访问码 p3q4
+    html_c = (
+        '<html><head><script>window.__cfg={code:"2000"};</script></head>'
+        '<body><a href="https://115cdn.com/s/swlo58o33q6">打开115</a>'
+        "<div><span>访问码：</span><span>p3q4</span></div></body></html>"
+    )
+    extracted_c = extract_share_link_from_resource_page([], html_c)
+    assert extracted_c is not None
+    assert extracted_c.receive_code == "p3q4"
+
+    # Case D: 浏览器提取返回 {url, code} 对象时补齐访问码
+    class _FakeEvalPage:
+        url = "https://re0.me/resource/slug1"
+
+        def evaluate(self, _script: str) -> Dict[str, str]:
+            return {"url": "https://115cdn.com/s/swlo58o33q6", "code": "m4n5"}
+
+        def content(self) -> str:
+            return "<html></html>"
+
+    assert (
+        client_a._extract_share_url_from_page(_FakeEvalPage())
+        == "https://115cdn.com/s/swlo58o33q6?password=m4n5"
+    )

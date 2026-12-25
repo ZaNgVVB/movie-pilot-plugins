@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import re
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
@@ -14,12 +15,12 @@ from .schemas import ParsedShareLink
 
 
 SUPPORTED_115_HOSTS = ("115.com", "115cdn.com", "anxia.com")
-_TRAILING_JUNK = frozenset(".,;，。；、）)」』\"'<>[]【】")
+_TRAILING_JUNK = frozenset(".,;，。；、）)」』\"'<>[]【】\\}")
 
-_URL_PATTERN = re.compile(r"https?://[^\s<>\"'）)」』【】]+", re.IGNORECASE)
+_URL_PATTERN = re.compile(r"https?://[^\s<>\"'\\）)」』【】]+", re.IGNORECASE)
 _SHARE_PATH_PATTERN = re.compile(r"^/s/([A-Za-z0-9_-]+)/?$")
 _RECEIVE_CODE_INLINE_PATTERN = re.compile(
-    r"(?:提取码|访问码|分享码|密码|pwd|password|code)\s*[:：=]?\s*([A-Za-z0-9]{4})\b",
+    r"(?:提取码|访问码|分享码|密码|access_code|receive_code|pwd|password|code)\s*[:：=]?\s*([A-Za-z0-9]{4})\b",
     re.IGNORECASE,
 )
 _FRAGMENT_CODE_PATTERN = re.compile(r"^[A-Za-z0-9]{4}$")
@@ -27,11 +28,28 @@ _PURE_CODE_LINE_PATTERN = re.compile(
     r"^\s*(?:提取码|访问码|分享码|密码)\s*[:：=]?\s*([A-Za-z0-9]{4})\s*$",
     re.IGNORECASE,
 )
+_CODE_CLEAN_PATTERN = re.compile(r"^([A-Za-z0-9]{4,8})")
+
+
+def sanitize_receive_code(raw: str) -> str:
+    """清洗 115 分享访问码，剥离 JSON 转义反斜杠、HTML 实体与末尾杂标点。"""
+    text = html_lib.unescape(str(raw or "")).strip()
+    if not text:
+        return ""
+    # 截断 JSON 转义序列（如 abcd\、abcd\u0026...）
+    if "\\" in text:
+        text = text.split("\\", 1)[0].strip()
+    while text and text[-1] in _TRAILING_JUNK:
+        text = text[:-1].strip()
+    match = _CODE_CLEAN_PATTERN.match(text)
+    return match.group(1) if match else ""
 
 
 def normalize_url_token(raw: str) -> str:
-    """清理 URL 末尾误粘连的标点与全角括号。"""
-    cleaned = (raw or "").strip()
+    """清理 URL 中的 HTML 实体、JSON 转义尾缀及误粘连的标点与全角括号。"""
+    cleaned = html_lib.unescape(str(raw or "")).strip()
+    if "\\" in cleaned:
+        cleaned = cleaned.split("\\", 1)[0].strip()
     while cleaned and cleaned[-1] in _TRAILING_JUNK:
         cleaned = cleaned[:-1].rstrip()
     return cleaned
@@ -71,13 +89,15 @@ def parse_single_share_link(
     share_code = path_match.group(1)
 
     query_params = parse_qs(parsed.query)
-    code = (receive_code or "").strip()
+    code = sanitize_receive_code(receive_code)
     if not code:
-        for key in ("password", "pwd", "receive_code", "code"):
+        for key in ("password", "pwd", "receive_code", "access_code", "passcode", "code"):
             values = query_params.get(key)
             if values and values[0].strip():
-                code = values[0].strip()
-                break
+                cleaned_val = sanitize_receive_code(values[0])
+                if cleaned_val:
+                    code = cleaned_val
+                    break
     if not code and parsed.fragment:
         frag = parsed.fragment.strip()
         if _FRAGMENT_CODE_PATTERN.match(frag):
@@ -85,7 +105,7 @@ def parse_single_share_link(
         else:
             frag_match = _RECEIVE_CODE_INLINE_PATTERN.search(frag)
             if frag_match:
-                code = frag_match.group(1)
+                code = sanitize_receive_code(frag_match.group(1))
 
     domain = (parsed.hostname or "115cdn.com").lower()
     normalized = f"https://115cdn.com/s/{share_code}"
@@ -101,26 +121,27 @@ def parse_single_share_link(
     )
 
 
-def _extract_nearby_code(line: str, url_end: int, next_line: str = "") -> str:
-    """从链接所在行后半段或紧邻下一行提取 4 位提取码。"""
+def _extract_nearby_code(line: str, url_start: int, url_end: int, next_line: str = "") -> str:
+    """从链接所在行附近窗口或紧邻下一行提取 4 位提取码（避免超长单行 HTML 误命中）。"""
     tail = line[url_end : url_end + 80]
     match = _RECEIVE_CODE_INLINE_PATTERN.search(tail)
     if match:
-        return match.group(1)
+        return sanitize_receive_code(match.group(1))
 
-    # 同一行链接前缀中可能先写提取码再写链接
-    prefix_match = _RECEIVE_CODE_INLINE_PATTERN.search(line[: max(0, url_end)])
-    if prefix_match:
-        return prefix_match.group(1)
+    # 同一行链接前缀仅扫描紧邻 80 字符窗口
+    prefix_window = line[max(0, url_start - 80) : max(0, url_start)]
+    prefix_matches = list(_RECEIVE_CODE_INLINE_PATTERN.finditer(prefix_window))
+    if prefix_matches:
+        return sanitize_receive_code(prefix_matches[-1].group(1))
 
     # 常见“第 1 行链接 + 第 2 行提取码”文案格式
     if next_line and not _URL_PATTERN.search(next_line):
         next_match = _PURE_CODE_LINE_PATTERN.match(next_line)
         if next_match:
-            return next_match.group(1)
+            return sanitize_receive_code(next_match.group(1))
         inline_next = _RECEIVE_CODE_INLINE_PATTERN.search(next_line)
         if inline_next:
-            return inline_next.group(1)
+            return sanitize_receive_code(inline_next.group(1))
     return ""
 
 
@@ -154,7 +175,7 @@ def extract_115_share_links(text: str) -> Tuple[List[ParsedShareLink], List[str]
                 continue
             matched_any_115 = True
             if not parsed.receive_code:
-                nearby_code = _extract_nearby_code(line, m.end(), next_line)
+                nearby_code = _extract_nearby_code(line, m.start(), m.end(), next_line)
                 if nearby_code:
                     parsed = parse_single_share_link(candidate, receive_code=nearby_code) or parsed
 

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 import time
@@ -24,8 +25,12 @@ except ImportError:  # pragma: no cover - 离线测试环境回退标准 httpx
     import httpx as _httpx  # type: ignore[no-redef]
 
 from .config import Re0TransferConfig
-from .schemas import Re0MediaItem, Re0ResourceItem
-from .share_links import extract_115_share_links, parse_single_share_link
+from .schemas import ParsedShareLink, Re0MediaItem, Re0ResourceItem
+from .share_links import (
+    extract_115_share_links,
+    parse_single_share_link,
+    sanitize_receive_code,
+)
 
 
 class Re0Error(Exception):
@@ -67,26 +72,186 @@ _TMDB_QUERY_PREFIX_PATTERN = re.compile(
 
 _EXTRACT_SHARE_URL_JS = r"""
 () => {
-    const valid = value => {
-        if (!value || typeof value !== 'string') return false;
+    const parseValid = value => {
+        if (!value || typeof value !== 'string') return null;
         try {
             const url = new URL(value.trim());
-            return ['http:', 'https:'].includes(url.protocol) &&
+            const ok = ['http:', 'https:'].includes(url.protocol) &&
                 /(^|\.)(115\.com|115cdn\.com|anxia\.com)$/i.test(url.hostname) &&
                 /^\/s\/[^/\s]+\/?$/.test(url.pathname) && !url.username && !url.password;
-        } catch { return false; }
+            if (!ok) return null;
+            const hasPwd = Boolean(
+                url.searchParams.get('password') ||
+                url.searchParams.get('pwd') ||
+                url.searchParams.get('receive_code') ||
+                url.searchParams.get('access_code') ||
+                url.searchParams.get('code') ||
+                /^#[A-Za-z0-9]{4}$/.test(url.hash || '')
+            );
+            return { url: url.toString(), hasPwd };
+        } catch { return null; }
     };
+    const candidates = [];
     for (const el of document.querySelectorAll('a[href], input, textarea')) {
         const value = el.tagName === 'A' ? el.href : el.value;
-        if (valid(value)) return value.trim();
+        const parsed = parseValid(value);
+        if (parsed) candidates.push(parsed);
     }
     const text = document.body ? (document.body.innerText || '') : '';
-    for (const value of text.match(/https?:\/\/[^\s<>"']+/g) || []) {
-        if (valid(value)) return value.trim();
+    for (const value of text.match(/https?:\/\/[^\s<>"'\\]+/g) || []) {
+        const parsed = parseValid(value);
+        if (parsed) candidates.push(parsed);
     }
-    return null;
+    const best = candidates.find(item => item.hasPwd) || candidates[0] || null;
+    if (!best) return null;
+    let code = '';
+    if (!best.hasPwd && text) {
+        const m = text.match(/(?:提取码|访问码|分享码|密码|Access\s*Code)\s*[:：=]?\s*([A-Za-z0-9]{4})\b/i);
+        if (m) code = m[1];
+    }
+    return { url: best.url, code };
 }
 """
+
+_SCRIPT_STYLE_PATTERN = re.compile(
+    r"<(?:script|style|noscript)\b[^>]*>.*?</(?:script|style|noscript)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
+_RSC_SPECIFIC_CODE_KEYS = (
+    "access_code",
+    "receive_code",
+    "extract_code",
+    "share_pwd",
+    "passcode",
+    "password",
+    "pwd",
+)
+_RSC_SIBLING_CODE_KEYS = _RSC_SPECIFIC_CODE_KEYS + ("secret", "code")
+_NON_CODE_KEYWORDS = frozenset({"true", "null", "none", "auto", "utf8", "html", "json", "text"})
+_VISIBLE_CODE_PATTERN = re.compile(
+    r"(?:提取码|访问码|分享码|密码|Access\s*Code)\s*[:：=]?\s*([A-Za-z0-9]{4})\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_code_from_dict(
+    data: Dict[str, Any],
+    keys: Tuple[str, ...],
+) -> str:
+    """从 RSC 字典对象中安全提取 4 位访问码，避免误命中布尔/占位词或状态码。"""
+    for code_key in keys:
+        raw_code = data.get(code_key)
+        if isinstance(raw_code, bool) or raw_code is None:
+            continue
+        if isinstance(raw_code, int):
+            if code_key == "code":
+                continue
+            text = str(raw_code)
+        elif isinstance(raw_code, str):
+            text = raw_code.strip()
+        else:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9]{4}", text) and text.lower() not in _NON_CODE_KEYWORDS:
+            return text
+    return ""
+
+
+def _merge_parsed_candidates(
+    candidates: List[ParsedShareLink],
+) -> Optional[ParsedShareLink]:
+    """合并同一资源页中提取的 115 链接，优先返回带合法访问码的链接。"""
+    if not candidates:
+        return None
+    by_code: Dict[str, ParsedShareLink] = {}
+    order: List[str] = []
+    for item in candidates:
+        if item.share_code not in by_code:
+            order.append(item.share_code)
+            by_code[item.share_code] = item
+        elif not by_code[item.share_code].receive_code and item.receive_code:
+            by_code[item.share_code] = item
+
+    for share_code in order:
+        if by_code[share_code].receive_code:
+            return by_code[share_code]
+    return by_code[order[0]]
+
+
+def extract_share_link_from_resource_page(
+    chunks: List[str],
+    html_body: str = "",
+) -> Optional[ParsedShareLink]:
+    """从 re0.me 已解锁资源页的 RSC 分片与可视 HTML 中精确提取 115 链接与访问码。
+
+    优先解析经 `json.JSONDecoder` 反转义的 Next.js RSC 对象树，避免原始 HTML 中的
+    JSON 转义反斜杠（如 `?password=abcd\\"`）污染 `receive_code`，并精准配对同对象
+    中的 `access_code` / `password` 字段。
+    """
+    candidates: List[ParsedShareLink] = []
+    fallback_rsc_code = ""
+
+    # 1. 结构化解析 Next.js RSC 对象树
+    records = _parse_rsc_records(chunks)
+    if records:
+        unresolved = object()
+        for record in records.values():
+            stack: List[Any] = [record]
+            while stack:
+                current = stack.pop()
+                if isinstance(current, list):
+                    stack.extend(reversed(current))
+                elif isinstance(current, dict):
+                    resolved_dict = {
+                        k: _resolve_rsc_ref(v, records, unresolved)
+                        for k, v in current.items()
+                    }
+                    # 仅从强语义访问码键记录跨对象兜底，避免无关对象的 code 字段误触发
+                    if not fallback_rsc_code:
+                        fallback_rsc_code = _extract_code_from_dict(
+                            resolved_dict, _RSC_SPECIFIC_CODE_KEYS
+                        )
+
+                    sibling_code = _extract_code_from_dict(
+                        resolved_dict, _RSC_SIBLING_CODE_KEYS
+                    )
+                    for val in resolved_dict.values():
+                        if isinstance(val, str) and "http" in val:
+                            parsed = parse_single_share_link(val)
+                            if parsed:
+                                if not parsed.receive_code and sibling_code:
+                                    parsed = (
+                                        parse_single_share_link(val, receive_code=sibling_code)
+                                        or parsed
+                                    )
+                                candidates.append(parsed)
+                    stack.extend(reversed(list(current.values())))
+
+    # 2. 在已反转义的 RSC 文本流中兜底提取（无 JSON 反斜杠残留）
+    if chunks:
+        chunk_links, _ = extract_115_share_links("\n".join(chunks))
+        candidates.extend(chunk_links)
+
+    # 3. 仅对去除 <script>/<style> 后的 HTML 可视结构提取，避免扫到 JS 源码或转义串
+    if html_body:
+        stripped_html = _SCRIPT_STYLE_PATTERN.sub(" ", html_body)
+        unescaped_html = html_lib.unescape(stripped_html)
+        html_links, _ = extract_115_share_links(unescaped_html)
+        candidates.extend(html_links)
+
+        best = _merge_parsed_candidates(candidates)
+        if best and not best.receive_code:
+            visible_text = _HTML_TAG_PATTERN.sub(" ", unescaped_html)
+            vis_match = _VISIBLE_CODE_PATTERN.search(visible_text)
+            if vis_match:
+                vis_code = sanitize_receive_code(vis_match.group(1))
+                if vis_code:
+                    return parse_single_share_link(best.normalized_url, receive_code=vis_code) or best
+
+    best = _merge_parsed_candidates(candidates)
+    if best and not best.receive_code and fallback_rsc_code:
+        return parse_single_share_link(best.normalized_url, receive_code=fallback_rsc_code) or best
+    return best
 
 
 def _redact_secret_text(text: str, secret: str) -> str:
@@ -1081,7 +1246,7 @@ class Re0WebClient:
         # 步骤 2：完整跟随同站页面及 NEXT_REDIRECT（/resource/115/{slug} -> /resource/{slug}），检查是否已露出 115 链接
         try:
             _emit("fetch_resource", "update", "跟进 Next.js 软跳转并检查页面是否已包含 115 链接")
-            _status2, _headers2, body2, final_url2, _chunks2 = (
+            _status2, _headers2, body2, final_url2, chunks2 = (
                 self._http_get_with_next_redirects(resource_url, rsc=False)
             )
             direct_final = parse_single_share_link(final_url2)
@@ -1101,15 +1266,14 @@ class Re0WebClient:
             _emit("fetch_resource", "fail", str(exc))
             raise
 
-        links, _ = extract_115_share_links(body2)
-        if links:
-            first = links[0]
-            _emit("fetch_resource", "done", f"资源已解锁（页面直接提取 {first.share_code}）")
+        extracted = extract_share_link_from_resource_page(chunks2, body2)
+        if extracted:
+            _emit("fetch_resource", "done", f"资源已解锁（页面直接提取 {extracted.share_code}）")
             _emit("browser_unlock", "skip", "资源已拥有，跳过浏览器上下文解锁")
             return Re0UnlockOutcome(
-                share_url=first.normalized_url,
+                share_url=extracted.normalized_url,
                 already_owned=True,
-                receive_code=first.receive_code,
+                receive_code=extracted.receive_code,
             )
 
         _emit("fetch_resource", "done", f"页面尚未解锁，准备进入解锁页 {urlsplit(final_url2 or resource_url).path}")
@@ -1203,28 +1367,36 @@ class Re0WebClient:
         )
 
     def _extract_share_url_from_page(self, page: Any) -> Optional[str]:
-        """从浏览器当前页面 URL、DOM 元素或源码中提取 115 分享链接。"""
+        """从浏览器当前页面 URL、DOM 元素或 RSC/源码中提取 115 分享链接（含访问码）。"""
         current_url = str(getattr(page, "url", "") or "")
         direct = parse_single_share_link(current_url)
-        if direct:
+        if direct and direct.receive_code:
             return direct.normalized_url
 
+        js_candidate: Optional[ParsedShareLink] = None
         if hasattr(page, "evaluate"):
             try:
-                js_url = page.evaluate(_EXTRACT_SHARE_URL_JS)
-                if isinstance(js_url, str) and js_url.strip():
-                    parsed_js = parse_single_share_link(js_url)
-                    if parsed_js:
-                        return parsed_js.normalized_url
+                js_res = page.evaluate(_EXTRACT_SHARE_URL_JS)
+                if isinstance(js_res, dict) and isinstance(js_res.get("url"), str):
+                    js_candidate = parse_single_share_link(
+                        js_res["url"],
+                        receive_code=str(js_res.get("code") or ""),
+                    )
+                elif isinstance(js_res, str) and js_res.strip():
+                    js_candidate = parse_single_share_link(js_res)
+                if js_candidate and js_candidate.receive_code:
+                    return js_candidate.normalized_url
             except Exception as exc:
                 if _is_navigation_destroyed_error(exc):
                     raise
 
-        html = page.content() or ""
-        found_links, _ = extract_115_share_links(html)
-        if found_links:
-            return found_links[0].normalized_url
-        return None
+        html_body = page.content() or ""
+        chunks = extract_next_f_chunks_from_html(html_body)
+        page_candidate = extract_share_link_from_resource_page(chunks, html_body)
+
+        candidates = [c for c in (direct, js_candidate, page_candidate) if c is not None]
+        best = _merge_parsed_candidates(candidates)
+        return best.normalized_url if best else None
 
     def _unlock_via_sdk_browser(
         self,

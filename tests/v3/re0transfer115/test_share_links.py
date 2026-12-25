@@ -45,3 +45,35 @@ def test_extract_multiline_mixed_text_and_dedup() -> None:
     assert items[1].receive_code == "z7x8"
     assert len(invalid) == 1
     assert "alipan.com" in invalid[0]
+
+
+def test_strip_json_escaped_backslash_html_entities_and_long_prefix_noise() -> None:
+    escaped_html = (
+        r'self.__next_f.push([1, "{\"url\":\"https://115cdn.com/s/swlo58o33q6?password=k9m2\"}"])'
+    )
+    items, _ = extract_115_share_links(escaped_html)
+    assert len(items) == 1
+    assert items[0].share_code == "swlo58o33q6"
+    assert items[0].receive_code == "k9m2"
+    assert items[0].normalized_url == "https://115cdn.com/s/swlo58o33q6?password=k9m2"
+
+    # HTML &amp; 实体与显式脏提取码清洗
+    entity_parsed = parse_single_share_link(
+        "https://115cdn.com/s/swlo58o33q6?password=ab12&amp;foo=bar\\"
+    )
+    assert entity_parsed is not None
+    assert entity_parsed.receive_code == "ab12"
+
+    dirty_code_parsed = parse_single_share_link(
+        "https://115cdn.com/s/swlo58o33q6",
+        receive_code="ab12\\",
+    )
+    assert dirty_code_parsed is not None
+    assert dirty_code_parsed.receive_code == "ab12"
+
+    # 超长单行前面出现无关 code=true 不应污染 80 字符窗口外的无密码链接
+    noisy_line = f'var code=true; {"x" * 120} https://115cdn.com/s/sw3nopwd123'
+    noisy_items, _ = extract_115_share_links(noisy_line)
+    assert len(noisy_items) == 1
+    assert noisy_items[0].share_code == "sw3nopwd123"
+    assert noisy_items[0].receive_code == ""

@@ -551,7 +551,11 @@ async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = fal
   }
 }
 
-async function requestRe0Preview(resource: Re0ResourceItem, confirmedPaid = false) {
+async function requestRe0Preview(
+  resource: Re0ResourceItem,
+  confirmedPaid = false,
+  forceRefresh = false,
+) {
   if (!resource.is_unlocked && resource.unlock_points > 0 && !confirmedPaid) {
     if (hostConfirm) {
       const ok = await confirmAction(
@@ -559,7 +563,7 @@ async function requestRe0Preview(resource: Re0ResourceItem, confirmedPaid = fals
         `资源：${resource.title}\n目标目录：${re0TargetDir.value || '默认接收目录'}\n\n确认后将向 re0.me 解锁该资源并打开 115 目录树弹窗，你可以自由选择具体季/集后再转存（不会立即整包转存）。`,
       )
       if (!ok) return
-      await requestRe0Preview(resource, true)
+      await requestRe0Preview(resource, true, forceRefresh)
       return
     }
     pendingPaidResource.value = resource
@@ -579,6 +583,7 @@ async function requestRe0Preview(resource: Re0ResourceItem, confirmedPaid = fals
       tmdb_id: selectedMedia.value?.tmdb_id || '',
       unlock_points: resource.is_unlocked ? 0 : resource.unlock_points,
       confirm_paid: confirmedPaid || resource.is_unlocked,
+      force_refresh: forceRefresh,
     })
 
     if (res.data?.requires_confirmation) {
@@ -680,10 +685,17 @@ function openSharePreview(link: ParsedShareLink) {
   previewDialog.value = true
 }
 
+async function handleRefreshRe0PreviewLink() {
+  const res = previewContext.value?.re0Resource
+  if (!res) return
+  await requestRe0Preview(res, true, true)
+}
+
 async function handlePreviewTransfer(payload: PreviewTransferPayload) {
   const ctx = previewContext.value
   if (!ctx) return
 
+  const effectiveCode = (payload.receiveCode || ctx.receiveCode || '').trim()
   previewSubmitting.value = true
   try {
     if (ctx.sourceMode === 're0' && ctx.re0Resource) {
@@ -697,7 +709,7 @@ async function handlePreviewTransfer(payload: PreviewTransferPayload) {
         already_owned: spent === 0,
         confirm_paid: true,
         direct_share_url: ctx.shareUrl,
-        receive_code: ctx.receiveCode,
+        receive_code: effectiveCode,
         file_ids: payload.mode === 'selected' ? payload.fileIds : [],
         target_dir: re0TargetDir.value || undefined,
         category: selectedMedia.value?.media_type || undefined,
@@ -717,7 +729,7 @@ async function handlePreviewTransfer(payload: PreviewTransferPayload) {
 
     const res = await pluginApi.value.post<TransferTaskState>('share/transfer/async', {
       url: ctx.shareUrl,
-      receive_code: ctx.receiveCode,
+      receive_code: effectiveCode,
       file_ids: payload.mode === 'selected' ? payload.fileIds : [],
       target_dir: shareTargetDir.value || undefined,
       auto_organize: shareAutoOrganize.value,
@@ -1558,7 +1570,9 @@ onUnmounted(() => {
       :title="previewContext?.title || ''"
       :target-dir="previewContext?.targetDir || ''"
       :submitting="previewSubmitting"
+      :refreshing-link="Boolean(previewContext?.re0Resource && unlockingSlug === previewContext.re0Resource.slug)"
       @confirm-transfer="handlePreviewTransfer"
+      @refresh-link="handleRefreshRe0PreviewLink"
       @error="msg => notify('error', msg)"
     />
 
