@@ -31,6 +31,7 @@ from .re0_client import (
     Re0AuthError,
     Re0ChallengeError,
     Re0Error,
+    Re0UnlockOutcome,
     Re0WebClient,
     normalize_poster_url,
     resolve_mp_image_settings,
@@ -48,6 +49,8 @@ from .schemas import (
     Re0SearchResponse,
     Re0TransferRequest,
     Re0TransferResult,
+    Re0UnlockRequest,
+    Re0UnlockResponse,
     ShareLinkParseRequest,
     ShareLinkParseResponse,
     SharePreviewRequest,
@@ -84,7 +87,7 @@ class Re0Transfer115(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "ZaNgVVB"
     author_url = "https://github.com/ZaNgVVB"
     plugin_config_prefix = "re0transfer115_"
@@ -99,6 +102,7 @@ class Re0Transfer115(_PluginBase):
         self._p115_service: Optional[P115TransferService] = None
         self._sub_engine: Optional[SubscribeAutoTransferEngine] = None
         self._task_manager: Optional[TransferTaskManager] = None
+        self._unlocked_share_cache: Dict[str, Re0UnlockOutcome] = {}
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """初始化或热重载插件配置与实例级服务（支持重复调用）。"""
@@ -235,6 +239,14 @@ class Re0Transfer115(_PluginBase):
                 "response_model": mp_schemas.Response[Re0ResourceListResponse],
             },
             {
+                "path": "/re0/unlock",
+                "endpoint": self.api_re0_unlock,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "仅解锁 re0.me 115 资源并返回分享链接（供预览目录树与选集使用）",
+                "response_model": mp_schemas.Response[Re0UnlockResponse],
+            },
+            {
                 "path": "/re0/transfer",
                 "endpoint": self.api_re0_transfer,
                 "methods": ["POST"],
@@ -364,6 +376,8 @@ class Re0Transfer115(_PluginBase):
             self._task_manager.stop()
         if self._p115_service is not None:
             self._p115_service.close()
+        with self._data_lock:
+            self._unlocked_share_cache.clear()
 
     # ------------------------------------------------------------------
     # 内部辅助：服务懒初始化、跨插件配置读取、持久化去重与通知
@@ -812,8 +826,14 @@ class Re0Transfer115(_PluginBase):
 
         with self._data_lock:
             dedup = self._load_dedup_raw()
+            unlocked_slugs = set(self._unlocked_share_cache.keys())
         for res in resources:
             res.already_transferred = f"slug:{res.slug}" in dedup
+            if res.slug in unlocked_slugs:
+                res.is_unlocked = True
+                res.unlock_points = 0
+                if "已解锁" not in res.tags:
+                    res.tags.append("已解锁")
 
         return mp_schemas.Response(
             success=True,
@@ -824,6 +844,90 @@ class Re0Transfer115(_PluginBase):
                 resources=resources,
                 media=detail_media,
                 prefer_image_proxy=prefer_image_proxy,
+            ),
+        )
+
+    def api_re0_unlock(
+        self,
+        payload: Re0UnlockRequest,
+    ) -> mp_schemas.Response[Re0UnlockResponse]:
+        """仅解锁并提取 re0.me 115 分享链接（不立即转存），用于前端打开文件树选集预览。"""
+        re0_client, _, _ = self._ensure_services()
+        slug = payload.slug.strip()
+
+        cached: Optional[Re0UnlockOutcome] = None
+        if not payload.force_refresh:
+            with self._data_lock:
+                cached = self._unlocked_share_cache.get(slug)
+
+        if cached is not None:
+            parsed_cached = parse_single_share_link(
+                cached.share_url,
+                receive_code=cached.receive_code,
+            )
+            return mp_schemas.Response(
+                success=True,
+                message="已复用本次会话中已解锁的 115 分享链接",
+                data=Re0UnlockResponse(
+                    status="unlocked",
+                    slug=slug,
+                    title=payload.title or slug,
+                    unlock_points=0,
+                    requires_confirmation=False,
+                    already_owned=True,
+                    share_code=parsed_cached.share_code if parsed_cached else "",
+                    share_url=parsed_cached.normalized_url if parsed_cached else cached.share_url,
+                    receive_code=parsed_cached.receive_code if parsed_cached else cached.receive_code,
+                    detail="已复用缓存链接，可直接浏览文件树选集",
+                ),
+            )
+
+        if payload.unlock_points > 0 and not payload.confirm_paid:
+            return mp_schemas.Response(
+                success=True,
+                message=f"该资源需要消耗 {payload.unlock_points} 积分，请二次确认后再解锁预览",
+                data=Re0UnlockResponse(
+                    status="confirmation_required",
+                    slug=slug,
+                    title=payload.title or slug,
+                    unlock_points=payload.unlock_points,
+                    requires_confirmation=True,
+                    detail="付费积分资源需要显式二次确认后才可解锁预览",
+                ),
+            )
+
+        try:
+            outcome = re0_client.unlock_resource(slug)
+        except (Re0ChallengeError, Re0AuthError) as exc:
+            self._send_notify(f"{self.plugin_name}：re0.me 解锁受阻", str(exc))
+            return mp_schemas.Response(success=False, message=str(exc), data=None)
+        except Re0Error as exc:
+            return mp_schemas.Response(success=False, message=str(exc), data=None)
+
+        parsed = parse_single_share_link(outcome.share_url, receive_code=outcome.receive_code)
+        normalized_outcome = Re0UnlockOutcome(
+            share_url=parsed.normalized_url if parsed else outcome.share_url,
+            already_owned=outcome.already_owned,
+            receive_code=parsed.receive_code if parsed else outcome.receive_code,
+        )
+        with self._data_lock:
+            self._unlocked_share_cache[slug] = normalized_outcome
+
+        spent_points = 0 if outcome.already_owned else payload.unlock_points
+        return mp_schemas.Response(
+            success=True,
+            message="已获取 115 分享链接，正在加载目录树",
+            data=Re0UnlockResponse(
+                status="unlocked",
+                slug=slug,
+                title=payload.title or slug,
+                unlock_points=spent_points,
+                requires_confirmation=False,
+                already_owned=outcome.already_owned,
+                share_code=parsed.share_code if parsed else "",
+                share_url=normalized_outcome.share_url,
+                receive_code=normalized_outcome.receive_code,
+                detail="解锁成功，可在目录树中勾选剧集或文件后转存",
             ),
         )
 
@@ -855,19 +959,24 @@ class Re0Transfer115(_PluginBase):
                 tracker.fail_step("validate", msg)
                 tracker.set_metadata(message=msg)
                 return
+            selected_ids = [str(fid).strip() for fid in (payload.file_ids or []) if str(fid).strip()]
             points_note = (
                 f"已确认允许消耗 {payload.unlock_points} 积分"
                 if payload.unlock_points > 0
                 else "免费或已解锁资源（0 积分）"
             )
-            tracker.complete_step("validate", f"{points_note} · 目标目录 {resolved_dir}")
+            sel_note = f" · 选集勾选 {len(selected_ids)} 项" if selected_ids else " · 整包转存"
+            tracker.complete_step("validate", f"{points_note}{sel_note} · 目标目录 {resolved_dir}")
 
             share_url = ""
             receive_code = ""
-            already_owned = True
+            already_owned = True if payload.already_owned is None else bool(payload.already_owned)
             if payload.direct_share_url:
-                tracker.start_step("fetch_resource", "校验提供的 115 直链")
-                parsed_direct = parse_single_share_link(payload.direct_share_url)
+                tracker.start_step("fetch_resource", "校验已解锁的 115 分享链接")
+                parsed_direct = parse_single_share_link(
+                    payload.direct_share_url,
+                    receive_code=payload.receive_code,
+                )
                 if not parsed_direct:
                     msg = "提供的直链不是有效的 115 分享链接"
                     tracker.fail_step("fetch_resource", msg)
@@ -875,51 +984,69 @@ class Re0Transfer115(_PluginBase):
                     return
                 share_url = parsed_direct.normalized_url
                 receive_code = parsed_direct.receive_code
-                tracker.complete_step("fetch_resource", f"命中直链 {parsed_direct.share_code}")
-                tracker.skip_step("browser_unlock", "已提供 115 直链，跳过浏览器解锁")
+                tracker.complete_step("fetch_resource", f"复用已解锁链接 {parsed_direct.share_code}")
+                tracker.skip_step("browser_unlock", "已通过预览解锁获取 115 链接，跳过浏览器解锁")
             else:
-                try:
-                    outcome = re0_client.unlock_resource(payload.slug, on_progress=cb)
-                    share_url = outcome.share_url
-                    receive_code = outcome.receive_code
-                    already_owned = outcome.already_owned
-                except (Re0ChallengeError, Re0AuthError) as exc:
-                    self._send_notify(f"{self.plugin_name}：re0.me 解锁受阻", str(exc))
-                    tracker.set_metadata(message=str(exc))
-                    self._record_transfer(
-                        source="re0_manual",
-                        title=payload.title or payload.slug,
-                        media_type=payload.media_type,
-                        media_identity=f"themoviedb:{payload.tmdb_id}" if payload.tmdb_id else "",
-                        slug=payload.slug,
-                        unlock_points=0,
-                        target_dir=resolved_dir,
-                        status="failed",
-                        message=str(exc),
-                        organized=False,
-                        task_id=tracker.task_id,
-                        total_duration_ms=tracker.total_duration_ms(),
-                        steps=tracker.snapshot_steps(),
+                cached_outcome: Optional[Re0UnlockOutcome] = None
+                with self._data_lock:
+                    cached_outcome = self._unlocked_share_cache.get(payload.slug.strip())
+                if cached_outcome is not None:
+                    parsed_cached = parse_single_share_link(
+                        cached_outcome.share_url,
+                        receive_code=cached_outcome.receive_code,
                     )
-                    raise
-                except Re0Error as exc:
-                    tracker.set_metadata(message=str(exc))
-                    self._record_transfer(
-                        source="re0_manual",
-                        title=payload.title or payload.slug,
-                        media_type=payload.media_type,
-                        media_identity=f"themoviedb:{payload.tmdb_id}" if payload.tmdb_id else "",
-                        slug=payload.slug,
-                        unlock_points=0,
-                        target_dir=resolved_dir,
-                        status="failed",
-                        message=str(exc),
-                        organized=False,
-                        task_id=tracker.task_id,
-                        total_duration_ms=tracker.total_duration_ms(),
-                        steps=tracker.snapshot_steps(),
-                    )
-                    raise
+                    share_url = parsed_cached.normalized_url if parsed_cached else cached_outcome.share_url
+                    receive_code = parsed_cached.receive_code if parsed_cached else cached_outcome.receive_code
+                    already_owned = True
+                    code_hint = parsed_cached.share_code if parsed_cached else "115分享"
+                    tracker.start_step("fetch_resource", "命中会话已解锁缓存")
+                    tracker.complete_step("fetch_resource", f"复用已解锁链接 {code_hint}")
+                    tracker.skip_step("browser_unlock", "已缓存解锁链接，跳过浏览器解锁")
+                else:
+                    try:
+                        outcome = re0_client.unlock_resource(payload.slug, on_progress=cb)
+                        share_url = outcome.share_url
+                        receive_code = outcome.receive_code
+                        already_owned = outcome.already_owned
+                        with self._data_lock:
+                            self._unlocked_share_cache[payload.slug.strip()] = outcome
+                    except (Re0ChallengeError, Re0AuthError) as exc:
+                        self._send_notify(f"{self.plugin_name}：re0.me 解锁受阻", str(exc))
+                        tracker.set_metadata(message=str(exc))
+                        self._record_transfer(
+                            source="re0_manual",
+                            title=payload.title or payload.slug,
+                            media_type=payload.media_type,
+                            media_identity=f"themoviedb:{payload.tmdb_id}" if payload.tmdb_id else "",
+                            slug=payload.slug,
+                            unlock_points=0,
+                            target_dir=resolved_dir,
+                            status="failed",
+                            message=str(exc),
+                            organized=False,
+                            task_id=tracker.task_id,
+                            total_duration_ms=tracker.total_duration_ms(),
+                            steps=tracker.snapshot_steps(),
+                        )
+                        raise
+                    except Re0Error as exc:
+                        tracker.set_metadata(message=str(exc))
+                        self._record_transfer(
+                            source="re0_manual",
+                            title=payload.title or payload.slug,
+                            media_type=payload.media_type,
+                            media_identity=f"themoviedb:{payload.tmdb_id}" if payload.tmdb_id else "",
+                            slug=payload.slug,
+                            unlock_points=0,
+                            target_dir=resolved_dir,
+                            status="failed",
+                            message=str(exc),
+                            organized=False,
+                            task_id=tracker.task_id,
+                            total_duration_ms=tracker.total_duration_ms(),
+                            steps=tracker.snapshot_steps(),
+                        )
+                        raise
 
             category = payload.category or (
                 payload.media_type if payload.media_type != "default" else None
@@ -927,11 +1054,15 @@ class Re0Transfer115(_PluginBase):
             transfer_res = p115_service.transfer_share(
                 share_url,
                 receive_code=receive_code,
+                file_ids=selected_ids,
                 target_dir=payload.target_dir,
                 category=category,
                 auto_organize=payload.auto_organize,
                 on_progress=cb,
             )
+            if not transfer_res.success and transfer_res.error_code == "share_expired":
+                with self._data_lock:
+                    self._unlocked_share_cache.pop(payload.slug.strip(), None)
 
             spent_points = 0 if already_owned else payload.unlock_points
             tracker.set_metadata(
@@ -1264,18 +1395,23 @@ class Re0Transfer115(_PluginBase):
             )
 
         if payload.direct_share_url:
-            parsed_direct = parse_single_share_link(payload.direct_share_url)
+            parsed_direct = parse_single_share_link(
+                payload.direct_share_url,
+                receive_code=payload.receive_code,
+            )
             if not parsed_direct:
                 return mp_schemas.Response(success=False, message="提供的直链不是有效的 115 分享链接", data=None)
             share_url = parsed_direct.normalized_url
             receive_code = parsed_direct.receive_code
-            already_owned = True
+            already_owned = True if payload.already_owned is None else bool(payload.already_owned)
         else:
             try:
                 outcome = re0_client.unlock_resource(payload.slug)
                 share_url = outcome.share_url
                 receive_code = outcome.receive_code
                 already_owned = outcome.already_owned
+                with self._data_lock:
+                    self._unlocked_share_cache[payload.slug.strip()] = outcome
             except (Re0ChallengeError, Re0AuthError) as exc:
                 self._send_notify(f"{self.plugin_name}：re0.me 解锁受阻", str(exc))
                 return mp_schemas.Response(success=False, message=str(exc), data=None)
@@ -1288,6 +1424,7 @@ class Re0Transfer115(_PluginBase):
         transfer_res = p115_service.transfer_share(
             share_url,
             receive_code=receive_code,
+            file_ids=payload.file_ids,
             target_dir=payload.target_dir,
             category=category,
             auto_organize=payload.auto_organize,

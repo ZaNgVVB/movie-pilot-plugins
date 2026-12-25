@@ -109,6 +109,33 @@ class Re0ResourceListResponse(BaseModel):
     warning: str = ""
 
 
+class Re0UnlockRequest(BaseModel):
+    """仅解锁 re0.me 115 资源并返回分享链接（供预览目录树与选集使用）。"""
+
+    slug: str = Field(min_length=1)
+    title: str = ""
+    media_type: Literal["movie", "tv", "anime", "default"] = "default"
+    tmdb_id: str = ""
+    unlock_points: int = Field(default=0, ge=0)
+    confirm_paid: bool = False
+    force_refresh: bool = False
+
+
+class Re0UnlockResponse(BaseModel):
+    """re0.me 仅解锁（预览选集前）返回结果。"""
+
+    status: Literal["unlocked", "confirmation_required", "failed"]
+    slug: str
+    title: str = ""
+    unlock_points: int = 0
+    requires_confirmation: bool = False
+    already_owned: bool = False
+    share_code: str = ""
+    share_url: str = ""
+    receive_code: str = ""
+    detail: str = ""
+
+
 class Re0TransferRequest(BaseModel):
     """从 re0.me 解锁并转存单条 115 资源的请求体。"""
 
@@ -122,6 +149,9 @@ class Re0TransferRequest(BaseModel):
     category: Optional[str] = None
     auto_organize: Optional[bool] = None
     direct_share_url: Optional[str] = None
+    receive_code: str = ""
+    file_ids: List[str] = Field(default_factory=list)
+    already_owned: Optional[bool] = None
 
 
 class Re0TransferResult(BaseModel):
@@ -198,6 +228,7 @@ class SharePreviewResponse(BaseModel):
     total_size: int = 0
     total_count: int = 0
     current_cid: int = 0
+    offset: int = 0
     has_more: bool = False
     items: List[ShareFileNode] = Field(default_factory=list)
 

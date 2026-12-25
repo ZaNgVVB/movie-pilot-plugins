@@ -181,3 +181,75 @@ def test_error_classification() -> None:
     assert classify_115_error({"state": False, "error": "访问码错误"})[0] == "invalid_receive_code"
     assert classify_115_error({"state": False, "error": "该分享已取消分享"})[0] == "share_expired"
     assert classify_115_error({"state": False, "error": "操作频繁，请稍后"})[0] == "rate_limited"
+
+
+def test_preview_pagination_and_empty_subdir_count() -> None:
+    class _PagedClient(_Fake115Client):
+        def share_snap(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+            self.snap_calls.append(payload)
+            cid = int(payload.get("cid") or 0)
+            offset = int(payload.get("offset") or 0)
+            limit = int(payload.get("limit") or 200)
+            if cid == 9999:
+                # 空子目录但 shareinfo.file_count 仍为全分享文件数，不应误判 has_more=True
+                return {
+                    "state": True,
+                    "data": {
+                        "count": 0,
+                        "shareinfo": {"share_title": "全集", "file_count": 300, "file_size": 1024},
+                        "list": [],
+                    },
+                }
+            all_items = [
+                {"fid": f"ep_{i}", "cid": str(cid), "n": f"Show.S01E{i:03d}.mkv", "s": 1000 + i}
+                for i in range(1, 6)
+            ]
+            page = all_items[offset : offset + limit]
+            return {
+                "state": True,
+                "data": {
+                    "count": len(all_items),
+                    "shareinfo": {"share_title": "全集", "file_count": 300, "file_size": 50000},
+                    "list": page,
+                },
+            }
+
+    client = _PagedClient()
+    plugin = _FakeP115DiskPlugin(client, enabled=True)
+    svc = P115TransferService(
+        Re0TransferConfig(p115_request_interval=0.5),
+        running_plugins_getter=lambda: {"P115Disk": plugin},
+    )
+    svc._stop_event.wait = lambda timeout=0: False  # type: ignore[method-assign]
+
+    p1 = svc.preview_share("https://115cdn.com/s/sw3paged?password=abcd", cid=10, limit=2, offset=0)
+    assert p1.offset == 0
+    assert p1.total_count == 5
+    assert p1.has_more is True
+    assert [n.file_id for n in p1.items] == ["ep_1", "ep_2"]
+
+    p2 = svc.preview_share("https://115cdn.com/s/sw3paged?password=abcd", cid=10, limit=2, offset=2)
+    assert p2.offset == 2
+    assert p2.has_more is True
+    assert [n.file_id for n in p2.items] == ["ep_3", "ep_4"]
+
+    p3 = svc.preview_share("https://115cdn.com/s/sw3paged?password=abcd", cid=10, limit=2, offset=4)
+    assert p3.offset == 4
+    assert p3.has_more is False
+    assert [n.file_id for n in p3.items] == ["ep_5"]
+
+    empty_sub = svc.preview_share("https://115cdn.com/s/sw3paged?password=abcd", cid=9999, limit=200, offset=0)
+    assert empty_sub.total_count == 0
+    assert empty_sub.has_more is False
+    assert empty_sub.items == []
+
+    # 跨目录多 file_id 转存去重并跳过全量快照
+    snap_before = len(client.snap_calls)
+    res = svc.transfer_share(
+        "https://115cdn.com/s/sw3paged?password=abcd",
+        file_ids=["s1_ep1", "s2_ep1", "s1_ep1"],
+    )
+    assert res.success is True
+    assert res.selected_count == 2
+    assert len(client.snap_calls) == snap_before
+    assert client.received_payloads[-1]["file_id"] == "s1_ep1,s2_ep1"

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
-import { createPluginApi, formatBytes } from '../api/client'
+import { createPluginApi } from '../api/client'
 import MediaPoster from './MediaPoster.vue'
+import SharePreviewDialog, { type PreviewTransferPayload } from './SharePreviewDialog.vue'
 import TimelineDialog from './TimelineDialog.vue'
 import type {
   BatchShareTransferResponse,
@@ -16,9 +17,8 @@ import type {
   Re0ResourceItem,
   Re0ResourceListResponse,
   Re0SearchResponse,
-  ShareFileNode,
+  Re0UnlockResponse,
   ShareLinkParseResponse,
-  SharePreviewResponse,
   SubscribeSyncRunResponse,
   TaskListResponse,
   TransferHistoryRecord,
@@ -73,10 +73,12 @@ const resourceList = ref<Re0ResourceItem[]>([])
 const re0TargetDir = ref('')
 const re0AutoOrganize = ref(false)
 const transferringSlug = ref('')
+const unlockingSlug = ref('')
 
 // 付费积分二次确认弹窗（宿主 moviepilot:confirm 不存在时的兜底弹窗）
 const paidConfirmDialog = ref(false)
 const pendingPaidResource = ref<Re0ResourceItem | null>(null)
+const pendingPaidAction = ref<'transfer' | 'preview'>('transfer')
 
 // Tab 2: 115 链接批量解析、预览选文件与转存
 const shareInputText = ref('')
@@ -89,13 +91,21 @@ const invalidShareLines = ref<string[]>([])
 const transferringShares = ref(false)
 const batchTransferResult = ref<BatchShareTransferResponse | null>(null)
 
-// 文件树预览抽屉/弹窗
+// 统一文件树预览与选集弹窗（同时服务于 Re0 预览选集 与 115 链接选文件）
+interface PreviewSessionContext {
+  sourceMode: 're0' | 'share'
+  shareUrl: string
+  shareCode: string
+  receiveCode: string
+  title: string
+  targetDir: string
+  re0Resource?: Re0ResourceItem
+  re0SpentPoints?: number
+}
+
 const previewDialog = ref(false)
-const previewLoading = ref(false)
-const previewLink = ref<ParsedShareLink | null>(null)
-const previewData = ref<SharePreviewResponse | null>(null)
-const previewBreadcrumbs = ref<Array<{ cid: number; name: string }>>([{ cid: 0, name: '分享根目录' }])
-const selectedFileIds = ref<string[]>([])
+const previewContext = ref<PreviewSessionContext | null>(null)
+const previewSubmitting = ref(false)
 
 // Tab 3: 订阅自动搜转与历史记录
 const runningSync = ref(false)
@@ -488,17 +498,18 @@ async function handleRetryTask(taskId: string) {
 }
 
 async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = false) {
-  if (resource.unlock_points > 0 && !confirmedPaid) {
+  if (!resource.is_unlocked && resource.unlock_points > 0 && !confirmedPaid) {
     if (hostConfirm) {
       const ok = await confirmAction(
         `确认消耗 ${resource.unlock_points} 积分解锁并转存？`,
-        `资源：${resource.title}\n目标目录：${re0TargetDir.value || '默认接收目录'}\n\n确认后将向 re0.me 提交解锁请求并转存至你的 115 网盘。`,
+        `资源：${resource.title}\n目标目录：${re0TargetDir.value || '默认接收目录'}\n\n确认后将向 re0.me 提交解锁请求并整包转存至你的 115 网盘。`,
       )
       if (!ok) return
       await requestRe0Transfer(resource, true)
       return
     }
     pendingPaidResource.value = resource
+    pendingPaidAction.value = 'transfer'
     paidConfirmDialog.value = true
     return
   }
@@ -512,8 +523,8 @@ async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = fal
         : resource.title,
       media_type: selectedMedia.value?.media_type || 'default',
       tmdb_id: selectedMedia.value?.tmdb_id || '',
-      unlock_points: resource.unlock_points,
-      confirm_paid: confirmedPaid,
+      unlock_points: resource.is_unlocked ? 0 : resource.unlock_points,
+      confirm_paid: confirmedPaid || resource.is_unlocked,
       target_dir: re0TargetDir.value || undefined,
       category: selectedMedia.value?.media_type || undefined,
       auto_organize: re0AutoOrganize.value,
@@ -521,6 +532,7 @@ async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = fal
 
     if (res.data?.requires_confirmation) {
       pendingPaidResource.value = resource
+      pendingPaidAction.value = 'transfer'
       paidConfirmDialog.value = true
       return
     }
@@ -539,12 +551,89 @@ async function requestRe0Transfer(resource: Re0ResourceItem, confirmedPaid = fal
   }
 }
 
+async function requestRe0Preview(resource: Re0ResourceItem, confirmedPaid = false) {
+  if (!resource.is_unlocked && resource.unlock_points > 0 && !confirmedPaid) {
+    if (hostConfirm) {
+      const ok = await confirmAction(
+        `确认消耗 ${resource.unlock_points} 积分解锁并预览选集？`,
+        `资源：${resource.title}\n目标目录：${re0TargetDir.value || '默认接收目录'}\n\n确认后将向 re0.me 解锁该资源并打开 115 目录树弹窗，你可以自由选择具体季/集后再转存（不会立即整包转存）。`,
+      )
+      if (!ok) return
+      await requestRe0Preview(resource, true)
+      return
+    }
+    pendingPaidResource.value = resource
+    pendingPaidAction.value = 'preview'
+    paidConfirmDialog.value = true
+    return
+  }
+
+  unlockingSlug.value = resource.slug
+  try {
+    const res = await pluginApi.value.post<Re0UnlockResponse>('re0/unlock', {
+      slug: resource.slug,
+      title: selectedMedia.value
+        ? `${selectedMedia.value.title} - ${resource.title}`
+        : resource.title,
+      media_type: selectedMedia.value?.media_type || 'default',
+      tmdb_id: selectedMedia.value?.tmdb_id || '',
+      unlock_points: resource.is_unlocked ? 0 : resource.unlock_points,
+      confirm_paid: confirmedPaid || resource.is_unlocked,
+    })
+
+    if (res.data?.requires_confirmation) {
+      pendingPaidResource.value = resource
+      pendingPaidAction.value = 'preview'
+      paidConfirmDialog.value = true
+      return
+    }
+
+    if (!res.success || !res.data || !res.data.share_url) {
+      notify('error', res.message || res.data?.detail || '解锁获取 115 分享链接失败')
+      return
+    }
+
+    // 更新本地列表解锁状态，后续重新预览或转存无需再确认扣分
+    const hit = resourceList.value.find(item => item.slug === resource.slug)
+    if (hit) {
+      hit.is_unlocked = true
+      hit.unlock_points = 0
+      if (!hit.tags.includes('已解锁')) {
+        hit.tags.push('已解锁')
+      }
+    }
+
+    previewContext.value = {
+      sourceMode: 're0',
+      shareUrl: res.data.share_url,
+      shareCode: res.data.share_code,
+      receiveCode: res.data.receive_code,
+      title: selectedMedia.value
+        ? `${selectedMedia.value.title} - ${resource.title}`
+        : resource.title,
+      targetDir: re0TargetDir.value || statusData.value?.default_target_dir || '/我的接收/Re0转存',
+      re0Resource: resource,
+      re0SpentPoints: res.data.already_owned ? 0 : res.data.unlock_points,
+    }
+    previewDialog.value = true
+  } catch (err) {
+    notify('error', `解锁预览异常：${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    unlockingSlug.value = ''
+  }
+}
+
 async function confirmPaidFallback() {
   const item = pendingPaidResource.value
+  const action = pendingPaidAction.value
   paidConfirmDialog.value = false
   pendingPaidResource.value = null
   if (item) {
-    await requestRe0Transfer(item, true)
+    if (action === 'preview') {
+      await requestRe0Preview(item, true)
+    } else {
+      await requestRe0Transfer(item, true)
+    }
   }
 }
 
@@ -579,64 +668,57 @@ async function parseShareInput() {
   }
 }
 
-async function openSharePreview(link: ParsedShareLink, cid = 0, folderName?: string) {
-  previewLink.value = link
+function openSharePreview(link: ParsedShareLink) {
+  previewContext.value = {
+    sourceMode: 'share',
+    shareUrl: link.normalized_url,
+    shareCode: link.share_code,
+    receiveCode: link.receive_code || shareManualCode.value.trim(),
+    title: `115 分享 ${link.share_code}`,
+    targetDir: shareTargetDir.value || statusData.value?.default_target_dir || '/我的接收/Re0转存',
+  }
   previewDialog.value = true
-  previewLoading.value = true
-  selectedFileIds.value = []
-  if (cid === 0) {
-    previewBreadcrumbs.value = [{ cid: 0, name: '分享根目录' }]
-  } else if (folderName) {
-    const existsIdx = previewBreadcrumbs.value.findIndex(b => b.cid === cid)
-    if (existsIdx >= 0) {
-      previewBreadcrumbs.value = previewBreadcrumbs.value.slice(0, existsIdx + 1)
-    } else {
-      previewBreadcrumbs.value.push({ cid, name: folderName })
-    }
-  }
-  try {
-    const res = await pluginApi.value.post<SharePreviewResponse>('share/preview', {
-      url: link.normalized_url,
-      receive_code: link.receive_code || shareManualCode.value.trim(),
-      cid,
-      limit: 200,
-      offset: 0,
-    })
-    if (res.success && res.data) {
-      previewData.value = res.data
-    } else {
-      previewData.value = null
-      notify('error', res.message || '获取 115 分享目录树失败')
-    }
-  } catch (err) {
-    previewData.value = null
-    notify('error', `预览分享内容异常：${err instanceof Error ? err.message : String(err)}`)
-  } finally {
-    previewLoading.value = false
-  }
 }
 
-function togglePreviewSelectAll() {
-  const allIds = (previewData.value?.items || []).map(node => node.file_id)
-  if (selectedFileIds.value.length === allIds.length) {
-    selectedFileIds.value = []
-  } else {
-    selectedFileIds.value = allIds
-  }
-}
+async function handlePreviewTransfer(payload: PreviewTransferPayload) {
+  const ctx = previewContext.value
+  if (!ctx) return
 
-async function transferSelectedPreviewFiles() {
-  if (!previewLink.value) return
-  if (selectedFileIds.value.length === 0) {
-    notify('warning', '请至少勾选一个文件或文件夹，或直接点击整包转存')
-    return
-  }
-  transferringShares.value = true
+  previewSubmitting.value = true
   try {
+    if (ctx.sourceMode === 're0' && ctx.re0Resource) {
+      const spent = ctx.re0SpentPoints ?? 0
+      const res = await pluginApi.value.post<TransferTaskState>('re0/transfer/async', {
+        slug: ctx.re0Resource.slug,
+        title: ctx.title,
+        media_type: selectedMedia.value?.media_type || 'default',
+        tmdb_id: selectedMedia.value?.tmdb_id || '',
+        unlock_points: spent,
+        already_owned: spent === 0,
+        confirm_paid: true,
+        direct_share_url: ctx.shareUrl,
+        receive_code: ctx.receiveCode,
+        file_ids: payload.mode === 'selected' ? payload.fileIds : [],
+        target_dir: re0TargetDir.value || undefined,
+        category: selectedMedia.value?.media_type || undefined,
+        auto_organize: re0AutoOrganize.value,
+      })
+      if (res.success && res.data && res.data.task_id) {
+        ctx.re0SpentPoints = 0
+        previewDialog.value = false
+        latestMemoryTask.value = res.data
+        openTaskTimeline(res.data)
+        await refreshTaskList()
+      } else {
+        notify('error', res.message || res.data?.message || '提交选集转存任务失败')
+      }
+      return
+    }
+
     const res = await pluginApi.value.post<TransferTaskState>('share/transfer/async', {
-      url: previewLink.value.normalized_url,
-      receive_code: previewLink.value.receive_code || shareManualCode.value.trim(),
-      file_ids: selectedFileIds.value,
+      url: ctx.shareUrl,
+      receive_code: ctx.receiveCode,
+      file_ids: payload.mode === 'selected' ? payload.fileIds : [],
       target_dir: shareTargetDir.value || undefined,
       auto_organize: shareAutoOrganize.value,
     })
@@ -649,9 +731,9 @@ async function transferSelectedPreviewFiles() {
       notify('error', res.message || '提交选文件转存任务失败')
     }
   } catch (err) {
-    notify('error', `选文件转存异常：${err instanceof Error ? err.message : String(err)}`)
+    notify('error', `选集转存异常：${err instanceof Error ? err.message : String(err)}`)
   } finally {
-    transferringShares.value = false
+    previewSubmitting.value = false
   }
 }
 
@@ -752,14 +834,6 @@ function sourceLabel(src: TransferHistoryRecord['source']): string {
   if (src === 're0_manual') return 'Re0 搜索'
   if (src === 're0_subscribe') return 'MP 订阅'
   return '115 链接'
-}
-
-function enterFolder(node: ShareFileNode) {
-  if (!node.is_dir || !previewLink.value) return
-  const nextCid = Number(node.cid || node.file_id)
-  if (!Number.isNaN(nextCid)) {
-    openSharePreview(previewLink.value, nextCid, node.name)
-  }
 }
 
 onMounted(async () => {
@@ -1162,12 +1236,24 @@ onUnmounted(() => {
                     <div class="re0-resource-cta">
                       <v-btn
                         size="small"
-                        :color="res.unlock_points > 0 ? 'warning' : 'primary'"
+                        :color="!res.is_unlocked && res.unlock_points > 0 ? 'warning' : 'primary'"
+                        variant="tonal"
+                        :loading="unlockingSlug === res.slug"
+                        :disabled="transferringSlug === res.slug"
+                        prepend-icon="mdi-playlist-check"
+                        @click="requestRe0Preview(res, false)"
+                      >
+                        预览选集
+                      </v-btn>
+                      <v-btn
+                        size="small"
+                        :color="!res.is_unlocked && res.unlock_points > 0 ? 'warning' : 'primary'"
                         :loading="transferringSlug === res.slug"
+                        :disabled="unlockingSlug === res.slug"
                         prepend-icon="mdi-cloud-upload"
                         @click="requestRe0Transfer(res, false)"
                       >
-                        {{ res.unlock_points > 0 ? '解锁并转存' : '转存到 115' }}
+                        {{ !res.is_unlocked && res.unlock_points > 0 ? '解锁并转存' : '转存到 115' }}
                       </v-btn>
                     </div>
                   </v-card-text>
@@ -1268,7 +1354,7 @@ onUnmounted(() => {
                       variant="tonal"
                       color="primary"
                       prepend-icon="mdi-file-tree"
-                      @click="openSharePreview(link, 0)"
+                      @click="openSharePreview(link)"
                     >
                       预览选文件
                     </v-btn>
@@ -1461,88 +1547,20 @@ onUnmounted(() => {
       </v-card-text>
     </v-card>
 
-    <!-- 115 分享文件树预览与勾选子文件弹窗 -->
-    <v-dialog v-model="previewDialog" max-width="760">
-      <v-card>
-        <v-card-title class="re0-dialog-title">
-          <span>预览 115 分享内容 · {{ previewData?.share_title || previewLink?.share_code }}</span>
-          <v-btn icon="mdi-close" variant="text" size="small" @click="previewDialog = false" />
-        </v-card-title>
-        <v-divider />
-        <v-card-text>
-          <div class="re0-breadcrumb-bar">
-            <v-btn
-              v-for="crumb in previewBreadcrumbs"
-              :key="crumb.cid"
-              size="x-small"
-              variant="text"
-              @click="previewLink && openSharePreview(previewLink, crumb.cid, crumb.name)"
-            >
-              / {{ crumb.name }}
-            </v-btn>
-            <span v-if="previewData" class="re0-meta-right">
-              共 {{ previewData.total_count }} 项 · {{ formatBytes(previewData.total_size) }}
-            </span>
-          </div>
-
-          <div v-if="previewLoading" class="re0-empty-hint">正在通过 share_snap 读取文件列表...</div>
-          <div v-else-if="!previewData || previewData.items.length === 0" class="re0-empty-hint">
-            当前目录下暂无可展示的文件条目。
-          </div>
-          <v-table v-else density="compact">
-            <thead>
-              <tr>
-                <th class="re0-col-check">
-                  <v-checkbox-btn
-                    :model-value="
-                      previewData.items.length > 0 &&
-                      selectedFileIds.length === previewData.items.length
-                    "
-                    @update:model-value="togglePreviewSelectAll"
-                  />
-                </th>
-                <th>名称</th>
-                <th>大小</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="node in previewData.items" :key="node.file_id">
-                <td>
-                  <v-checkbox-btn v-model="selectedFileIds" :value="node.file_id" />
-                </td>
-                <td>
-                  <v-btn
-                    v-if="node.is_dir"
-                    variant="text"
-                    size="small"
-                    prepend-icon="mdi-folder"
-                    @click="enterFolder(node)"
-                  >
-                    {{ node.name }}
-                  </v-btn>
-                  <span v-else>{{ node.name }}</span>
-                </td>
-                <td>{{ node.is_dir ? '文件夹' : formatBytes(node.size) }}</td>
-              </tr>
-            </tbody>
-          </v-table>
-        </v-card-text>
-        <v-divider />
-        <v-card-actions>
-          <span class="re0-selected-count">已勾选 {{ selectedFileIds.length }} 项</span>
-          <v-spacer />
-          <v-btn variant="text" @click="previewDialog = false">取消</v-btn>
-          <v-btn
-            color="primary"
-            :loading="transferringShares"
-            :disabled="selectedFileIds.length === 0"
-            @click="transferSelectedPreviewFiles"
-          >
-            仅转存勾选条目
-          </v-btn>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
+    <!-- 统一 115 文件树预览、剧集范围勾选、跨目录勾选与分页弹窗 -->
+    <SharePreviewDialog
+      v-model="previewDialog"
+      :plugin-api="pluginApi"
+      :source-mode="previewContext?.sourceMode || 'share'"
+      :share-url="previewContext?.shareUrl || ''"
+      :share-code="previewContext?.shareCode || ''"
+      :receive-code="previewContext?.receiveCode || ''"
+      :title="previewContext?.title || ''"
+      :target-dir="previewContext?.targetDir || ''"
+      :submitting="previewSubmitting"
+      @confirm-transfer="handlePreviewTransfer"
+      @error="msg => notify('error', msg)"
+    />
 
     <!-- 实时执行步骤时间轴与历史步骤回看弹窗 -->
     <TimelineDialog
@@ -1555,12 +1573,18 @@ onUnmounted(() => {
     <!-- 付费积分资源兜底二次确认弹窗 -->
     <v-dialog v-model="paidConfirmDialog" max-width="460">
       <v-card>
-        <v-card-title>确认消耗积分解锁资源？</v-card-title>
+        <v-card-title>
+          {{ pendingPaidAction === 'preview' ? '确认消耗积分解锁并预览选集？' : '确认消耗积分解锁资源？' }}
+        </v-card-title>
         <v-card-text v-if="pendingPaidResource">
           <p>
             资源：<strong>{{ pendingPaidResource.title }}</strong>
           </p>
-          <p>
+          <p v-if="pendingPaidAction === 'preview'">
+            需要消耗 <strong>{{ pendingPaidResource.unlock_points }}</strong> 积分。
+            确认后将向 re0.me 解锁并打开 115 目录树供你勾选需要转存的剧集/文件（不会立即整包转存）。
+          </p>
+          <p v-else>
             需要消耗 <strong>{{ pendingPaidResource.unlock_points }}</strong> 积分。
             确认后将向 re0.me 请求解锁并转存至 <code>{{ re0TargetDir || '默认目录' }}</code>。
           </p>
@@ -1568,7 +1592,9 @@ onUnmounted(() => {
         <v-card-actions>
           <v-spacer />
           <v-btn variant="text" @click="paidConfirmDialog = false">取消</v-btn>
-          <v-btn color="warning" variant="flat" @click="confirmPaidFallback">确认消耗并转存</v-btn>
+          <v-btn color="warning" variant="flat" @click="confirmPaidFallback">
+            {{ pendingPaidAction === 'preview' ? '确认解锁并预览' : '确认消耗并转存' }}
+          </v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -1840,14 +1866,14 @@ onUnmounted(() => {
 
 .re0-resource-cta {
   flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .re0-col-right {
   text-align: right;
-}
-
-.re0-col-check {
-  width: 48px;
 }
 
 .re0-ellipsis-cell {
@@ -1855,32 +1881,6 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.re0-dialog-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.re0-breadcrumb-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  margin-bottom: 8px;
-}
-
-.re0-meta-right {
-  margin-left: auto;
-  font-size: 12px;
-  opacity: 0.75;
-}
-
-.re0-selected-count {
-  font-size: 13px;
-  opacity: 0.8;
-  padding-left: 8px;
 }
 
 .re0-clickable-chip {

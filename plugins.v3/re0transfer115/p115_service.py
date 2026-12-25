@@ -449,8 +449,11 @@ class P115TransferService:
             if node:
                 nodes.append(node)
 
+        raw_count = data.get("count")
+        if raw_count is None and int(cid) == 0:
+            raw_count = shareinfo.get("file_count")
         try:
-            total_count = int(data.get("count") or shareinfo.get("file_count") or len(nodes))
+            total_count = int(raw_count) if raw_count is not None else len(nodes)
         except (TypeError, ValueError):
             total_count = len(nodes)
         try:
@@ -458,14 +461,16 @@ class P115TransferService:
         except (TypeError, ValueError):
             total_size = 0
 
+        safe_count = max(0, total_count)
         return SharePreviewResponse(
             share_code=parsed.share_code,
             receive_code=parsed.receive_code,
             share_title=str(shareinfo.get("share_title") or ""),
             total_size=max(0, total_size),
-            total_count=max(0, total_count),
+            total_count=safe_count,
             current_cid=int(cid),
-            has_more=(offset + len(nodes) < total_count),
+            offset=max(0, int(offset)),
+            has_more=bool(nodes) and (max(0, int(offset)) + len(nodes) < safe_count),
             items=nodes,
         )
 

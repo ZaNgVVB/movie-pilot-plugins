@@ -85,6 +85,19 @@ export interface Re0ResourceListResponse {
   warning: string
 }
 
+export interface Re0UnlockResponse {
+  status: 'unlocked' | 'confirmation_required' | 'failed'
+  slug: string
+  title: string
+  unlock_points: number
+  requires_confirmation: boolean
+  already_owned: boolean
+  share_code: string
+  share_url: string
+  receive_code: string
+  detail: string
+}
+
 export interface Re0TransferResult {
   status: 'transferred' | 'confirmation_required' | 'already_transferred' | 'failed'
   slug: string
@@ -128,6 +141,7 @@ export interface SharePreviewResponse {
   total_size: number
   total_count: number
   current_cid: number
+  offset?: number
   has_more: boolean
   items: ShareFileNode[]
 }
