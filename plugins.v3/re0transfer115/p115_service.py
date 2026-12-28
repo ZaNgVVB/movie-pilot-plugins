@@ -12,11 +12,12 @@
 from __future__ import annotations
 
 import hashlib
+import queue
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from app.sdk.logging import logger
 
@@ -47,6 +48,25 @@ SOURCE_LABELS: Dict[P115SourceKind, str] = {
 }
 
 _SHARE_RECEIVE_BATCH_SIZE = 500
+_ORGANIZE_STOP_SENTINEL = object()
+_ORGANIZE_WORKER_IDLE_TIMEOUT = 30.0
+_ORGANIZE_VISIBILITY_RETRY_DELAY = 1.5
+_ORGANIZE_LOOSE_FILE_BATCH_THRESHOLD = 5
+_ORGANIZE_DIRECT_LOOKUP_LIMIT = 5
+
+
+def _normalize_item_names(raw_names: Optional[Sequence[str]]) -> List[str]:
+    """清理并去重本次转存落入目标目录的顶层条目名称（过滤路径分隔符与非法段）。"""
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for raw in raw_names or ():
+        name = str(raw or "").strip()
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            continue
+        if name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    return cleaned
 
 
 class P115ServiceError(Exception):
@@ -220,15 +240,39 @@ class P115TransferService:
         self._owned_cookie_hash: str = ""
         self._owned_source: P115SourceKind = "none"
 
+        # 独立后台媒体整理派发队列：避免 MP 目录递归扫描（叠加 P115Disk 2s/次限流）阻塞转存时间轴与串行队列
+        self._organize_lock = threading.Lock()
+        self._organize_queue: "queue.Queue[Any]" = queue.Queue()
+        self._organize_worker: Optional[threading.Thread] = None
+        self._organize_pending_keys: set[Tuple[str, str, Tuple[str, ...]]] = set()
+        self._organize_stopping = False
+
     def update_config(self, config: Re0TransferConfig) -> None:
         """热更新配置。"""
         with self._lock:
             self._config = config
             self._stop_event.clear()
+        with self._organize_lock:
+            self._organize_stopping = False
 
     def close(self) -> None:
-        """停止在途等待并释放自建客户端缓存（绝不关闭借用的 P115Disk 客户端）。"""
+        """停止在途等待、后台整理派发线程并释放自建客户端缓存（绝不关闭借用的 P115Disk 客户端）。"""
         self._stop_event.set()
+        with self._organize_lock:
+            self._organize_stopping = True
+            self._organize_pending_keys.clear()
+            org_worker = self._organize_worker
+            if org_worker is not None and org_worker.is_alive():
+                self._organize_queue.put(_ORGANIZE_STOP_SENTINEL)
+        if (
+            org_worker is not None
+            and org_worker.is_alive()
+            and org_worker is not threading.current_thread()
+        ):
+            org_worker.join(timeout=3.0)
+        with self._organize_lock:
+            if self._organize_worker is not None and not self._organize_worker.is_alive():
+                self._organize_worker = None
         with self._lock:
             if self._owned_client is not None:
                 close_fn = getattr(self._owned_client, "close", None)
@@ -240,6 +284,15 @@ class P115TransferService:
             self._owned_client = None
             self._owned_cookie_hash = ""
             self._owned_source = "none"
+
+    def wait_organize_idle(self, timeout: float = 5.0) -> bool:
+        """等待后台 MP 整理派发队列清空（供单元测试使用）。"""
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while time.monotonic() < deadline:
+            if self._organize_queue.unfinished_tasks == 0:
+                return True
+            time.sleep(0.02)
+        return self._organize_queue.unfinished_tasks == 0
 
     def _get_running_plugins(self) -> Dict[str, Any]:
         if self._running_plugins_getter is not None:
@@ -606,14 +659,14 @@ class P115TransferService:
             items=nodes,
         )
 
-    def _collect_root_file_ids(
+    def _collect_root_nodes(
         self,
         handle: ResolvedP115Handle,
         share_code: str,
         receive_code: str,
-    ) -> List[str]:
-        """分页拉取分享根目录的全部顶层 `file_id`，供整包转存使用。"""
-        collected: List[str] = []
+    ) -> List[ShareFileNode]:
+        """分页拉取分享根目录的全部顶层节点（保留 file_id 与名称），供整包转存与精准触发整理使用。"""
+        collected: List[ShareFileNode] = []
         seen: set[str] = set()
         offset = 0
         page_size = 200
@@ -634,7 +687,7 @@ class P115TransferService:
                 node = _extract_file_node(entry)
                 if node and node.file_id not in seen:
                     seen.add(node.file_id)
-                    collected.append(node.file_id)
+                    collected.append(node)
 
             try:
                 total = int(data.get("count") or len(collected))
@@ -647,34 +700,230 @@ class P115TransferService:
 
         return collected
 
+    def _collect_root_file_ids(
+        self,
+        handle: ResolvedP115Handle,
+        share_code: str,
+        receive_code: str,
+    ) -> List[str]:
+        """分页拉取分享根目录的全部顶层 `file_id`，供整包转存使用。"""
+        return [node.file_id for node in self._collect_root_nodes(handle, share_code, receive_code)]
+
+    def _ensure_organize_worker_locked(self) -> None:
+        if self._organize_worker is None or not self._organize_worker.is_alive():
+            self._organize_worker = threading.Thread(
+                target=self._organize_worker_loop,
+                name="re0transfer115-mp-organize",
+                daemon=True,
+            )
+            self._organize_worker.start()
+
+    def _organize_worker_loop(self) -> None:
+        while True:
+            try:
+                job = self._organize_queue.get(timeout=_ORGANIZE_WORKER_IDLE_TIMEOUT)
+            except queue.Empty:
+                with self._organize_lock:
+                    if not self._organize_queue.empty():
+                        continue
+                    self._organize_worker = None
+                    return
+
+            if job is _ORGANIZE_STOP_SENTINEL:
+                self._organize_queue.task_done()
+                return
+
+            disk_name, target_dir, item_names = job
+            with self._organize_lock:
+                self._organize_pending_keys.discard(job)
+                stopping = self._organize_stopping
+            try:
+                if not stopping and not self._stop_event.is_set():
+                    self._execute_organize_job(disk_name, target_dir, item_names)
+            except Exception as exc:
+                logger.warning(
+                    f"【Re0Transfer115】后台触发 MoviePilot 媒体整理异常（{disk_name}:{target_dir}）: {exc}"
+                )
+            finally:
+                self._organize_queue.task_done()
+
+    def _resolve_organize_targets(
+        self,
+        storage_chain: Any,
+        disk_name: str,
+        target_dir: str,
+        dir_item: Any,
+        item_names: Tuple[str, ...],
+    ) -> List[Any]:
+        """定位本次新增转存的精确 FileItem 列表，避免对公共接收目录下所有历史子目录做全量递归扫描。"""
+        if not item_names:
+            return [dir_item]
+
+        wanted = set(item_names)
+        children: Optional[List[Any]] = None
+        matched: List[Any] = []
+
+        list_fn = getattr(storage_chain, "list_files", None)
+        if callable(list_fn):
+            try:
+                raw_children = list_fn(dir_item, recursion=False)
+                if raw_children is not None:
+                    children = list(raw_children)
+                    matched = [
+                        child
+                        for child in children
+                        if (str(getattr(child, "name", "") or "").strip()) in wanted
+                    ]
+                    # 115 转存成功后云端列表可能存在短暂最终一致性延迟，未命中时轻量重试一次
+                    if not matched and not self._stop_event.is_set():
+                        if not self._stop_event.wait(timeout=_ORGANIZE_VISIBILITY_RETRY_DELAY):
+                            retry_children = list_fn(dir_item, recursion=False)
+                            if retry_children is not None:
+                                children = list(retry_children)
+                                matched = [
+                                    child
+                                    for child in children
+                                    if (str(getattr(child, "name", "") or "").strip()) in wanted
+                                ]
+            except Exception as exc:
+                logger.debug(f"【Re0Transfer115】非递归列举 {disk_name}:{target_dir} 失败，尝试回退: {exc}")
+
+        # 若存储不支持 list_files 或列举异常，对少量条目直接按精确路径查询
+        if children is None and len(item_names) <= _ORGANIZE_DIRECT_LOOKUP_LIMIT:
+            for name in item_names:
+                if self._stop_event.is_set():
+                    break
+                try:
+                    child_item = storage_chain.get_file_item(
+                        storage=disk_name,
+                        path=Path(target_dir) / name,
+                    )
+                    if child_item:
+                        matched.append(child_item)
+                except Exception:
+                    continue
+
+        if not matched:
+            return [dir_item]
+
+        # 若接收目录中没有其他无关子目录且本次落盘为大量散落文件，直接整理目录一次（避免 N 次单文件父目录列举）
+        if children is not None:
+            other_dirs = [
+                child
+                for child in children
+                if getattr(child, "type", "") == "dir"
+                and (str(getattr(child, "name", "") or "").strip()) not in wanted
+            ]
+            matched_files = [item for item in matched if getattr(item, "type", "") != "dir"]
+            if not other_dirs and len(matched_files) > _ORGANIZE_LOOSE_FILE_BATCH_THRESHOLD:
+                return [dir_item]
+
+        # 目录优先、文件在后，保持可预测的触发顺序
+        matched_dirs = [item for item in matched if getattr(item, "type", "") == "dir"]
+        matched_non_dirs = [item for item in matched if getattr(item, "type", "") != "dir"]
+        return matched_dirs + matched_non_dirs
+
+    def _execute_organize_job(
+        self,
+        disk_name: str,
+        target_dir: str,
+        item_names: Tuple[str, ...],
+    ) -> bool:
+        """在独立后台线程内执行 MoviePilot 媒体整理触发。"""
+        if self._organize_trigger is not None:
+            try:
+                return bool(self._organize_trigger(disk_name, target_dir))
+            except Exception as exc:
+                logger.warning(f"【Re0Transfer115】自定义整理回调异常（{disk_name}:{target_dir}）: {exc}")
+                return False
+
+        started = time.monotonic()
+        try:
+            from app.chain.storage import StorageChain
+            from app.chain.transfer import TransferChain
+
+            storage_chain = StorageChain()
+            transfer_chain = TransferChain()
+            dir_item = storage_chain.get_file_item(
+                storage=disk_name,
+                path=Path(target_dir),
+            )
+            if not dir_item:
+                logger.warning(
+                    f"【Re0Transfer115】后台触发 MP 媒体整理跳过：未找到目录 {disk_name}:{target_dir}"
+                )
+                return False
+
+            targets = self._resolve_organize_targets(
+                storage_chain,
+                disk_name,
+                target_dir,
+                dir_item,
+                item_names,
+            )
+            triggered = 0
+            for target_item in targets:
+                if self._stop_event.is_set():
+                    break
+                res = transfer_chain.do_transfer(fileitem=target_item)
+                triggered += 1
+                if isinstance(res, tuple) and len(res) >= 2 and res[0] is False:
+                    target_path = getattr(target_item, "path", target_dir)
+                    logger.warning(
+                        f"【Re0Transfer115】MP 媒体整理返回未完成（{disk_name}:{target_path}）：{res[1]}"
+                    )
+
+            elapsed = time.monotonic() - started
+            scope_desc = (
+                f"{len(targets)} 个精确目标"
+                if targets and targets[0] is not dir_item
+                else f"目录 {target_dir}"
+            )
+            logger.info(
+                f"【Re0Transfer115】后台已触发 MP 媒体整理（{disk_name} · {scope_desc}，"
+                f"调用 {triggered} 次，耗时 {elapsed:.2f}s）"
+            )
+            return triggered > 0
+        except Exception as exc:
+            elapsed = time.monotonic() - started
+            logger.warning(
+                f"【Re0Transfer115】后台触发 MP 媒体整理失败（{disk_name}:{target_dir}，"
+                f"耗时 {elapsed:.2f}s）: {exc}"
+            )
+            return False
+
     def _maybe_trigger_organize(
         self,
         handle: ResolvedP115Handle,
         target_dir: str,
         should_organize: bool,
+        *,
+        item_names: Optional[Sequence[str]] = None,
     ) -> bool:
-        """按开关可选触发 MoviePilot 媒体整理（默认关闭，交由 MP/P115StrmHelper 监控接管）。"""
-        if not should_organize:
+        """按开关异步派发 MoviePilot 媒体整理，避免同步目录扫描阻塞转存时间轴与串行队列。"""
+        if not should_organize or self._stop_event.is_set():
             return False
-        if self._organize_trigger is not None:
+
+        # 无外部注入回调时，先做零 I/O 模块存在性检查，宿主机缺少链模块时立刻返回 False
+        if self._organize_trigger is None:
             try:
-                return bool(self._organize_trigger(handle.disk_name, target_dir))
+                from app.chain.storage import StorageChain  # noqa: F401
+                from app.chain.transfer import TransferChain  # noqa: F401
             except Exception:
                 return False
-        try:
-            from app.chain.storage import StorageChain
-            from app.chain.transfer import TransferChain
 
-            fileitem = StorageChain().get_file_item(
-                storage=handle.disk_name,
-                path=Path(target_dir),
-            )
-            if not fileitem:
+        normalized_dir = self._config.normalized_dir(target_dir)
+        clean_names = tuple(_normalize_item_names(item_names))
+        job_key = (handle.disk_name, normalized_dir, clean_names)
+
+        with self._organize_lock:
+            if self._organize_stopping or self._stop_event.is_set():
                 return False
-            TransferChain().do_transfer(fileitem=fileitem)
-            return True
-        except Exception:
-            return False
+            if job_key not in self._organize_pending_keys:
+                self._organize_pending_keys.add(job_key)
+                self._ensure_organize_worker_locked()
+                self._organize_queue.put(job_key)
+        return True
 
     def transfer_share(
         self,
@@ -682,6 +931,7 @@ class P115TransferService:
         *,
         receive_code: str = "",
         file_ids: Optional[List[str]] = None,
+        file_names: Optional[List[str]] = None,
         target_dir: Optional[str] = None,
         category: Optional[str] = None,
         auto_organize: Optional[bool] = None,
@@ -732,13 +982,16 @@ class P115TransferService:
                     seen_ids.add(fid)
                     dedup_ids.append(fid)
 
+            transferred_names: List[str] = []
             if not dedup_ids:
                 _emit("share_snap", "start", f"读取分享 {parsed.share_code} 的根目录文件快照")
-                dedup_ids = self._collect_root_file_ids(
+                root_nodes = self._collect_root_nodes(
                     handle,
                     parsed.share_code,
                     parsed.receive_code,
                 )
+                dedup_ids = [node.file_id for node in root_nodes]
+                transferred_names = _normalize_item_names([node.name for node in root_nodes])
                 if not dedup_ids:
                     _emit("share_snap", "fail", "该 115 分享链接中没有可转存的文件")
                     return SingleShareTransferResult(
@@ -752,6 +1005,7 @@ class P115TransferService:
                     )
                 _emit("share_snap", "done", f"已读取分享快照，共 {len(dedup_ids)} 个顶层条目")
             else:
+                transferred_names = _normalize_item_names(file_names)
                 _emit("share_snap", "skip", f"已手动勾选 {len(dedup_ids)} 个指定条目，跳过全量快照读取")
 
             current_stage = "share_receive"
@@ -783,10 +1037,25 @@ class P115TransferService:
 
             current_stage = "mp_organize"
             if should_organize:
-                _emit("mp_organize", "start", f"正在触发 MoviePilot 媒体整理（{handle.disk_name}:{resolved_dir}）")
-                organized = self._maybe_trigger_organize(handle, resolved_dir, True)
+                _emit("mp_organize", "start", f"正在提交 MoviePilot 后台媒体整理（{handle.disk_name}:{resolved_dir}）")
+                organized = self._maybe_trigger_organize(
+                    handle,
+                    resolved_dir,
+                    True,
+                    item_names=transferred_names,
+                )
                 if organized:
-                    _emit("mp_organize", "done", "已触发 MoviePilot 媒体整理任务")
+                    if len(transferred_names) == 1:
+                        org_detail = (
+                            f"已异步提交 MoviePilot 后台媒体整理（精准定位：{transferred_names[0]}）"
+                        )
+                    elif transferred_names:
+                        org_detail = (
+                            f"已异步提交 MoviePilot 后台媒体整理（精准定位 {len(transferred_names)} 项）"
+                        )
+                    else:
+                        org_detail = f"已异步提交 MoviePilot 后台媒体整理（目录 {resolved_dir}）"
+                    _emit("mp_organize", "done", org_detail)
                 else:
                     _emit("mp_organize", "done", "转存已完成；MP 整理未能立即触发（可由监控接管）")
             else:
@@ -800,6 +1069,7 @@ class P115TransferService:
                 target_dir=resolved_dir,
                 target_cid=target_cid,
                 selected_count=len(dedup_ids),
+                transferred_names=transferred_names,
                 message=f"已转存 {len(dedup_ids)} 个条目至 {resolved_dir}",
                 organized=organized,
             )

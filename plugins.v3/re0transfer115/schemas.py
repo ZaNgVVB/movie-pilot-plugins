@@ -151,6 +151,7 @@ class Re0TransferRequest(BaseModel):
     direct_share_url: Optional[str] = None
     receive_code: str = ""
     file_ids: List[str] = Field(default_factory=list)
+    file_names: List[str] = Field(default_factory=list)
     already_owned: Optional[bool] = None
 
 
@@ -240,6 +241,7 @@ class ShareTransferRequest(BaseModel):
     url: Optional[str] = None
     receive_code: str = ""
     file_ids: List[str] = Field(default_factory=list)
+    file_names: List[str] = Field(default_factory=list)
     target_dir: Optional[str] = None
     category: Optional[str] = None
     auto_organize: Optional[bool] = None
@@ -254,6 +256,7 @@ class SingleShareTransferResult(BaseModel):
     target_dir: str = ""
     target_cid: Optional[int] = None
     selected_count: int = 0
+    transferred_names: List[str] = Field(default_factory=list)
     error_code: str = ""
     message: str = ""
     organized: bool = False

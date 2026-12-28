@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
+import time
+import types
 from typing import Any, Dict, List
 
 import pytest
@@ -173,7 +176,9 @@ def test_preview_whole_and_selective_transfer_and_organize() -> None:
     assert sel_res.selected_count == 1
     assert sel_res.organized is True
     assert runtime_client.received_payloads[-1]["file_id"] == "9002"
+    assert svc.wait_organize_idle(timeout=2.0) is True
     assert organized_calls == [("115网盘Plus", "/我的接收/自定义")]
+    svc.close()
 
 
 def test_error_classification() -> None:
@@ -345,3 +350,141 @@ def test_large_64bit_cid_precision_app_format_fallback_and_forbid_reason() -> No
     with pytest.raises(P115ServiceError) as exc_info:
         svc.preview_share("https://115cdn.com/s/sw3app?password=abcd", cid="0")
     assert "违规" in str(exc_info.value)
+
+
+def test_organize_is_async_non_blocking_and_targets_only_new_items(
+    monkeypatch: Any,
+) -> None:
+    """回归测试：触发 MP 整理不得阻塞转存/时间轴，且仅针对新增条目而非扫描全目录历史子项。"""
+    import app.plugins.re0transfer115.p115_service as p115_mod
+
+    monkeypatch.setattr(p115_mod, "_ORGANIZE_VISIBILITY_RETRY_DELAY", 0.02)
+
+    class _FakeFileItem:
+        def __init__(self, path: str, name: str, item_type: str = "dir") -> None:
+            self.storage = "115网盘Plus"
+            self.path = path
+            self.name = name
+            self.type = item_type
+
+    root_dir = _FakeFileItem("/我的接收/Re0转存/", "Re0转存", "dir")
+    old_dir_1 = _FakeFileItem("/我的接收/Re0转存/历史影片A/", "历史影片A", "dir")
+    old_dir_2 = _FakeFileItem("/我的接收/Re0转存/历史剧集B/", "历史剧集B", "dir")
+    new_dir = _FakeFileItem("/我的接收/Re0转存/正片目录/", "正片目录", "dir")
+    new_file = _FakeFileItem("/我的接收/Re0转存/Dune2.mkv", "Dune2.mkv", "file")
+
+    list_calls: List[tuple[str, bool]] = []
+    transfer_calls: List[str] = []
+    state = {"children": [old_dir_1, old_dir_2, new_dir, new_file], "delay_visible": False, "list_attempt": 0}
+
+    class _FakeStorageChain:
+        def get_file_item(self, storage: str, path: Path) -> Any:
+            assert storage == "115网盘Plus"
+            if path.as_posix() == "/我的接收/Re0转存":
+                return root_dir
+            return None
+
+        def list_files(self, fileitem: Any, recursion: bool = False) -> List[Any]:
+            list_calls.append((fileitem.path, recursion))
+            state["list_attempt"] += 1
+            if state["delay_visible"] and state["list_attempt"] == 1:
+                # 模拟 115 短暂最终一致性延迟：首次列举尚未出现新条目
+                return [old_dir_1, old_dir_2]
+            return list(state["children"])
+
+    class _FakeTransferChain:
+        def do_transfer(self, fileitem: Any, **_kwargs: Any) -> tuple[bool, str]:
+            # 模拟慢整理扫描（0.25s），验证主线程 transfer_share 不会等待它
+            time.sleep(0.25)
+            transfer_calls.append(fileitem.path)
+            return True, ""
+
+    fake_chain_pkg = sys.modules.get("app.chain") or types.ModuleType("app.chain")
+    fake_chain_pkg.__path__ = []  # type: ignore[attr-defined]
+    fake_storage_mod = types.ModuleType("app.chain.storage")
+    fake_transfer_mod = types.ModuleType("app.chain.transfer")
+    fake_storage_mod.StorageChain = _FakeStorageChain  # type: ignore[attr-defined]
+    fake_transfer_mod.TransferChain = _FakeTransferChain  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "app.chain", fake_chain_pkg)
+    monkeypatch.setitem(sys.modules, "app.chain.storage", fake_storage_mod)
+    monkeypatch.setitem(sys.modules, "app.chain.transfer", fake_transfer_mod)
+
+    runtime_client = _Fake115Client("runtime")
+    p115disk_plugin = _FakeP115DiskPlugin(runtime_client, enabled=True)
+    svc = P115TransferService(
+        Re0TransferConfig(p115_request_interval=0.5, auto_organize=True),
+        running_plugins_getter=lambda: {"P115Disk": p115disk_plugin},
+    )
+    svc._stop_event.wait = lambda timeout=0: False  # type: ignore[method-assign]
+
+    # 1. 整包转存：mp_organize 步骤立即返回（远小于后台 do_transfer 的 0.25s），且只触发新增两项
+    stages: List[tuple[str, str, str]] = []
+    t0 = time.monotonic()
+    res = svc.transfer_share(
+        "https://115cdn.com/s/sw3demo1?password=abcd",
+        auto_organize=True,
+        on_progress=lambda stg, st, det: stages.append((stg, st, det)),
+    )
+    elapsed = time.monotonic() - t0
+    assert res.success is True
+    assert res.organized is True
+    assert res.transferred_names == ["正片目录", "Dune2.mkv"]
+    assert elapsed < 0.15
+    assert any(stg == "mp_organize" and st == "done" and "精准定位 2 项" in det for stg, st, det in stages)
+
+    assert svc.wait_organize_idle(timeout=3.0) is True
+    # 仅非递归列举根目录一次，且只针对新增的目录与文件调用 do_transfer，绝不扫描历史目录或整目录
+    assert list_calls == [("/我的接收/Re0转存/", False)]
+    assert transfer_calls == ["/我的接收/Re0转存/正片目录/", "/我的接收/Re0转存/Dune2.mkv"]
+
+    # 2. 选文件转存（传入 file_names）且首次列举遇到 115 最终一致性延迟 -> 重试一次后精准命中单文件
+    list_calls.clear()
+    transfer_calls.clear()
+    state["delay_visible"] = True
+    state["list_attempt"] = 0
+    sel_res = svc.transfer_share(
+        "https://115cdn.com/s/sw3demo1?password=abcd",
+        file_ids=["9002"],
+        file_names=["Dune2.mkv"],
+        auto_organize=True,
+    )
+    assert sel_res.success is True
+    assert sel_res.organized is True
+    assert svc.wait_organize_idle(timeout=3.0) is True
+    assert len(list_calls) == 2
+    assert transfer_calls == ["/我的接收/Re0转存/Dune2.mkv"]
+
+    # 3. 若新增条目被 115 改名导致名称未命中，自动回退到整个 target_dir，确保不漏整理
+    list_calls.clear()
+    transfer_calls.clear()
+    state["delay_visible"] = False
+    state["children"] = [old_dir_1, old_dir_2]
+    fallback_res = svc.transfer_share(
+        "https://115cdn.com/s/sw3demo1?password=abcd",
+        file_ids=["9002"],
+        file_names=["RenamedElsewhere.mkv"],
+        auto_organize=True,
+    )
+    assert fallback_res.success is True
+    assert svc.wait_organize_idle(timeout=3.0) is True
+    assert transfer_calls == ["/我的接收/Re0转存/"]
+
+    # 4. 干净接收目录（无其他无关子目录）且落盘大量散落文件（>5）-> 合并为单次目录触发避免 N 次单文件扫描
+    list_calls.clear()
+    transfer_calls.clear()
+    loose_files = [
+        _FakeFileItem(f"/我的接收/Re0转存/Ep{i:02d}.mkv", f"Ep{i:02d}.mkv", "file")
+        for i in range(1, 8)
+    ]
+    state["children"] = loose_files
+    many_res = svc.transfer_share(
+        "https://115cdn.com/s/sw3demo1?password=abcd",
+        file_ids=[f"id_{i}" for i in range(1, 8)],
+        file_names=[f"Ep{i:02d}.mkv" for i in range(1, 8)],
+        auto_organize=True,
+    )
+    assert many_res.success is True
+    assert svc.wait_organize_idle(timeout=3.0) is True
+    assert transfer_calls == ["/我的接收/Re0转存/"]
+
+    svc.close()

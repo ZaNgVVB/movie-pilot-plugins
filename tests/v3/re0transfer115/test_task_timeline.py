@@ -246,3 +246,95 @@ def test_share_async_single_and_batch_timeline() -> None:
     ]
 
     plugin.stop_service()
+
+
+def test_timeline_mp_organize_does_not_block_serial_queue(monkeypatch: Any) -> None:
+    """回归测试：开启自动整理后，时间轴 mp_organize 毫秒级完成且不阻塞后续串行转存任务。"""
+    import sys
+    import types
+
+    plugin = Re0Transfer115()
+    plugin.init_plugin({"enabled": True, "u115_cookie": "UID=ok", "auto_organize": True})
+    plugin.api_clear_history(ClearHistoryRequest(clear_history=True, clear_dedup=True))
+
+    do_transfer_calls: List[str] = []
+
+    class _SlowFileItem:
+        def __init__(self, path: str, name: str, item_type: str = "dir") -> None:
+            self.storage = "115网盘Plus"
+            self.path = path
+            self.name = name
+            self.type = item_type
+
+    root_item = _SlowFileItem("/我的接收/Re0转存/", "Re0转存", "dir")
+    child_a = _SlowFileItem("/我的接收/Re0转存/电影A/", "电影A", "dir")
+    child_b = _SlowFileItem("/我的接收/Re0转存/电影B/", "电影B", "dir")
+
+    class _StubStorageChain:
+        def get_file_item(self, storage: str, path: Any) -> Any:
+            return root_item
+
+        def list_files(self, fileitem: Any, recursion: bool = False) -> List[Any]:
+            return [child_a, child_b]
+
+    class _SlowTransferChain:
+        def do_transfer(self, fileitem: Any, **_kwargs: Any) -> tuple[bool, str]:
+            time.sleep(0.3)
+            do_transfer_calls.append(fileitem.path)
+            return True, ""
+
+    fake_chain_pkg = sys.modules.get("app.chain") or types.ModuleType("app.chain")
+    fake_chain_pkg.__path__ = []  # type: ignore[attr-defined]
+    fake_storage_mod = types.ModuleType("app.chain.storage")
+    fake_transfer_mod = types.ModuleType("app.chain.transfer")
+    fake_storage_mod.StorageChain = _StubStorageChain  # type: ignore[attr-defined]
+    fake_transfer_mod.TransferChain = _SlowTransferChain  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "app.chain", fake_chain_pkg)
+    monkeypatch.setitem(sys.modules, "app.chain.storage", fake_storage_mod)
+    monkeypatch.setitem(sys.modules, "app.chain.transfer", fake_transfer_mod)
+
+    class _FastClient:
+        def fs_dir_getid(self, _path: str) -> dict[str, Any]:
+            return {"state": True, "id": 100}
+
+        def share_snap(self, payload: dict[str, Any]) -> dict[str, Any]:
+            name = "电影A" if payload["share_code"] == "sw3fast1" else "电影B"
+            return {
+                "state": True,
+                "data": {"count": 1, "list": [{"cid": "111", "n": name, "s": 0}]},
+            }
+
+        def share_receive(self, _payload: dict[str, Any]) -> dict[str, Any]:
+            return {"state": True}
+
+    assert plugin._p115_service is not None
+    plugin._p115_service._client_factory = lambda _c: _FastClient()
+    plugin._p115_service._stop_event.wait = lambda timeout=0: False  # type: ignore[method-assign]
+
+    t_start = time.monotonic()
+    r1 = plugin.api_transfer_share_async(
+        ShareTransferRequest(url="https://115cdn.com/s/sw3fast1?password=aaaa", auto_organize=True)
+    )
+    r2 = plugin.api_transfer_share_async(
+        ShareTransferRequest(url="https://115cdn.com/s/sw3fast2?password=bbbb", auto_organize=True)
+    )
+    assert r1.success and r1.data and r2.success and r2.data
+    assert plugin._ensure_task_manager().wait_idle(timeout=3.0) is True
+    queue_elapsed = time.monotonic() - t_start
+
+    # 两条串行转存任务应在后台两次 0.3s do_transfer（共 0.6s）之前全部完成
+    assert queue_elapsed < 0.25
+    st1 = plugin.api_get_task(r1.data.task_id).data
+    st2 = plugin.api_get_task(r2.data.task_id).data
+    assert st1 is not None and st1.status == "success" and st1.organized is True
+    assert st2 is not None and st2.status == "success" and st2.organized is True
+    org_step_1 = next(s for s in st1.steps if s.key == "mp_organize")
+    org_step_2 = next(s for s in st2.steps if s.key == "mp_organize")
+    assert org_step_1.duration_ms is not None and org_step_1.duration_ms < 150
+    assert org_step_2.duration_ms is not None and org_step_2.duration_ms < 150
+
+    # 等待后台整理线程跑完，验证两个新增目录均真正触发了 do_transfer
+    assert plugin._p115_service.wait_organize_idle(timeout=3.0) is True
+    assert do_transfer_calls == ["/我的接收/Re0转存/电影A/", "/我的接收/Re0转存/电影B/"]
+
+    plugin.stop_service()

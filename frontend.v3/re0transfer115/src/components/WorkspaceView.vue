@@ -717,6 +717,7 @@ async function handlePreviewTransfer(payload: PreviewTransferPayload) {
         direct_share_url: ctx.shareUrl,
         receive_code: effectiveCode,
         file_ids: payload.mode === 'selected' ? payload.fileIds : [],
+        file_names: payload.mode === 'selected' ? payload.fileNames : [],
         target_dir: re0TargetDir.value || undefined,
         category: selectedMedia.value?.media_type || undefined,
         auto_organize: re0AutoOrganize.value,
@@ -737,6 +738,7 @@ async function handlePreviewTransfer(payload: PreviewTransferPayload) {
       url: ctx.shareUrl,
       receive_code: effectiveCode,
       file_ids: payload.mode === 'selected' ? payload.fileIds : [],
+      file_names: payload.mode === 'selected' ? payload.fileNames : [],
       target_dir: shareTargetDir.value || undefined,
       auto_organize: shareAutoOrganize.value,
     })

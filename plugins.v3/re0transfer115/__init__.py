@@ -87,7 +87,7 @@ class Re0Transfer115(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.3.2"
+    plugin_version = "1.3.3"
     plugin_author = "ZaNgVVB"
     author_url = "https://github.com/ZaNgVVB"
     plugin_config_prefix = "re0transfer115_"
@@ -1055,6 +1055,7 @@ class Re0Transfer115(_PluginBase):
                 share_url,
                 receive_code=receive_code,
                 file_ids=selected_ids,
+                file_names=payload.file_names,
                 target_dir=payload.target_dir,
                 category=category,
                 auto_organize=payload.auto_organize,
@@ -1195,6 +1196,7 @@ class Re0Transfer115(_PluginBase):
                     share_url,
                     receive_code=receive_code,
                     file_ids=fids,
+                    file_names=payload.file_names,
                     target_dir=payload.target_dir,
                     category=payload.category,
                     auto_organize=payload.auto_organize,
@@ -1238,6 +1240,7 @@ class Re0Transfer115(_PluginBase):
             )
             tracker.start_step("transfer_batch", f"准备依次转存 {len(pre_targets)} 条 115 分享")
             results: List[SingleShareTransferResult] = []
+            batch_transferred_names: List[str] = []
             succeeded = 0
             failed = 0
             for idx, (share_url, receive_code, fids, share_code) in enumerate(pre_targets, start=1):
@@ -1257,6 +1260,7 @@ class Re0Transfer115(_PluginBase):
                 results.append(res)
                 if res.success:
                     succeeded += 1
+                    batch_transferred_names.extend(res.transferred_names)
                 else:
                     failed += 1
                 tracker.set_metadata(share_results=results)
@@ -1269,12 +1273,24 @@ class Re0Transfer115(_PluginBase):
 
             organized = False
             if should_organize and succeeded > 0:
-                tracker.start_step("mp_organize", f"正在触发 MoviePilot 媒体整理（{resolved_dir}）")
-                organized = p115_service._maybe_trigger_organize(handle, resolved_dir, True)
-                tracker.complete_step(
-                    "mp_organize",
-                    "已触发 MoviePilot 媒体整理任务" if organized else "批量转存已完成；MP 整理交由监控接管",
+                all_have_names = all(bool(r.transferred_names) for r in results if r.success)
+                organize_names = batch_transferred_names if all_have_names else []
+                tracker.start_step("mp_organize", f"正在提交 MoviePilot 后台媒体整理（{resolved_dir}）")
+                organized = p115_service._maybe_trigger_organize(
+                    handle,
+                    resolved_dir,
+                    True,
+                    item_names=organize_names,
                 )
+                if organized:
+                    org_msg = (
+                        f"已异步提交 MoviePilot 后台媒体整理（精准定位 {len(set(organize_names))} 项）"
+                        if organize_names
+                        else f"已异步提交 MoviePilot 后台媒体整理（目录 {resolved_dir}）"
+                    )
+                else:
+                    org_msg = "批量转存已完成；MP 整理交由监控接管"
+                tracker.complete_step("mp_organize", org_msg)
             else:
                 reason = "批量均失败，跳过整理" if succeeded == 0 else "未开启自动整理，交由现有 MP / P115StrmHelper 监控接管"
                 tracker.skip_step("mp_organize", reason)
@@ -1425,6 +1441,7 @@ class Re0Transfer115(_PluginBase):
             share_url,
             receive_code=receive_code,
             file_ids=payload.file_ids,
+            file_names=payload.file_names,
             target_dir=payload.target_dir,
             category=category,
             auto_organize=payload.auto_organize,
@@ -1551,6 +1568,7 @@ class Re0Transfer115(_PluginBase):
                 share_url,
                 receive_code=receive_code,
                 file_ids=fids,
+                file_names=payload.file_names if len(targets) == 1 else [],
                 target_dir=payload.target_dir,
                 category=payload.category,
                 auto_organize=payload.auto_organize,

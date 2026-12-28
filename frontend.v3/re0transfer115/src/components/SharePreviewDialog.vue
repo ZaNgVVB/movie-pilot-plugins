@@ -23,6 +23,7 @@ export interface SelectedNodeRecord {
 
 export interface PreviewTransferPayload {
   fileIds: string[]
+  fileNames: string[]
   mode: 'selected' | 'all'
   selectedCount: number
   selectedSummary: string
@@ -526,9 +527,11 @@ function cancelLoadAll() {
 function submitSelected() {
   if (selectedCount.value === 0) return
   const fileIds = Object.keys(selectedMap.value)
+  const fileNames = selectedList.value.map(item => item.name).filter(Boolean)
   const summary = `跨 ${selectedDirCount.value} 个目录勾选 ${fileIds.length} 项`
   emit('confirm-transfer', {
     fileIds,
+    fileNames,
     mode: 'selected',
     selectedCount: fileIds.length,
     selectedSummary: summary,
@@ -539,6 +542,7 @@ function submitSelected() {
 function submitWholeShare() {
   emit('confirm-transfer', {
     fileIds: [],
+    fileNames: [],
     mode: 'all',
     selectedCount: 0,
     selectedSummary: '整包转存',
